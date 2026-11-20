@@ -18,7 +18,7 @@ export interface SheetPhoto {
 }
 export interface MapContour { id: string; pixels: Pixel[]; closed: boolean; lengthPx: number; heightM: number | null }
 export type ContourHeightReference = 'reference' | 'relative';
-export interface AutomaticContours { schema: string; trackId: string | null; used: number; pending: number; registrationStamp: string; enabled?: boolean }
+export interface AutomaticContours { schema: string; trackId: string | null; used: number; pending: number; registrationStamp: string; enabled?: boolean; sharedFrom?: string }
 export interface ContourReport { assetId: string; version: number; revision: number; intervalM?: number | null;
   heightReference: ContourHeightReference; automatic?: AutomaticContours; contributionStale?: boolean;
   contours: (MapContour & { calibrated: boolean; automaticallyUsed?: boolean; suggestedHeightM: number | null; suggestionSpreadM: number | null;

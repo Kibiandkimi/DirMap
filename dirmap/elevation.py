@@ -51,17 +51,69 @@ def models():
                                                 'travelSchema': travel.SCHEMA, 'travelModels': []})
 
 
+def superseded(tracks):
+    """Automatic contours of one printed sheet count once: {unused id: used id}.
+
+    The same image uploaded again, or by another account, is registered a
+    little differently and so is another record. The latest registration is
+    used; the others stay with their owners and take over if it is removed.
+    """
+    used, unused = {}, {}
+    for record in sorted((t for t in tracks if t.get('automatic') and t['enabled']), key=lambda t: (-t.get('createdAt', 0), t['id'])):
+        if used.setdefault(record['sourceSha256'], record['id']) != record['id']:
+            unused[record['id']] = used[record['sourceSha256']]
+    return unused
+
+
+def contributing(tracks):
+    unused = superseded(tracks)
+    return [t for t in tracks if t['enabled'] and t['id'] not in unused]
+
+
+def built_from(source, built):
+    """Whether the stored models already reflect these contributions."""
+    unused = superseded(source['tracks'])
+    return (built.get('sourceVersion') == source['version'] and built.get('schema') == SCHEMA and built.get('travelSchema') == travel.SCHEMA
+            and not any(unused.keys() & set(r['trackIds']) for r in built['regions']))
+
+
+def follow_place_names(built):
+    """Name each region after the place around its centre; True if any changed.
+
+    A name is display only and no part of a fingerprint or model file, so a
+    place added or renamed later never touches what a published course pinned.
+    """
+    from . import sites
+    places, changed = sites.everywhere(), False
+    for index, record in enumerate(built['regions']):
+        lng, lat = record['frame']['origin']
+        name = next((s['name'] for s in places if s['bbox'][0] <= lng <= s['bbox'][2] and s['bbox'][1] <= lat <= s['bbox'][3]), None)
+        if name is None:
+            name = record['name'] if re.fullmatch(r'地形区域 \d+', record.get('name') or '') else f'地形区域 {index+1}'
+        for item in [record, *(m for m in built.get('travelModels', []) if m['regionId'] == record['id'])]:
+            if item.get('name') != name:
+                item['name'] = name; changed = True
+    return changed
+
+
 def public_status():
     with store.LOCK:
         source, built = catalogue(), models()
+        if follow_place_names(built) and (root()/'models.json').exists():
+            try:
+                store.atomic_json(root()/'models.json', built)
+            except OSError:
+                pass  # this listing still shows the current names
+    unused = superseded(source['tracks'])
     datums = {r.get('datum', 'relative-recorded-height') for r in built['regions']}
     travel_models = built.get('travelModels', [])
     diagnostics = {t['id']: t for r in travel_models for t in r['tracks']}
     return {'version': source['version'], 'modelVersion': built.get('sourceVersion', 0),
-            'needsRebuild': source['version'] != built.get('sourceVersion') or built.get('schema') != SCHEMA or built.get('travelSchema') != travel.SCHEMA,
-            'builtAt': built.get('builtAt'), 'tracks': [{**t, 'speedLearning': diagnostics.get(t['id'])} for t in source['tracks']],
+            'needsRebuild': not built_from(source, built),
+            'builtAt': built.get('builtAt'), 'tracks': [{**t, 'speedLearning': diagnostics.get(t['id']), 'duplicateOf': unused.get(t['id']),
+                                                         'suggestedActivity': suggested_activity(t)} for t in source['tracks']],
             'regions': built['regions'], 'travelModels': travel_models,
-            'pointCount': sum(t['pointCount'] for t in source['tracks'] if t['enabled']),
+            'pointCount': sum(t['pointCount'] for t in contributing(source['tracks'])),
             'shared': True, 'datum': next(iter(datums)) if len(datums) == 1 else
             'mixed-height-references' if datums else 'relative-recorded-height'}
 
@@ -75,6 +127,29 @@ def parse_time(text):
 
 
 TRACK_SUFFIXES = ('.kml', '.gpx', '.tcx')
+# Words that sports apps put in an export's file name, title or type field.
+ACTIVITY_WORDS = {
+    'bicycle': r'(?<![a-z])(?:bicycl(?:e|ing)|cycl(?:e|ing)|bik(?:e|ing)|rid(?:e|ing)|mtb)(?![a-z])|骑行|骑车|单车|自行车',
+    'run': r'(?<![a-z])(?:run(?:ning)?|jog(?:ging)?)(?![a-z])|跑(?!道)',
+    'walk': r'(?<![a-z])(?:walk(?:ing)?|hik(?:e|ing)|trek(?:king)?)(?![a-z])|步行|徒步|健走|散步|走路|跑走|走跑|登山|爬山|远足'}
+
+
+def named_activity(*texts):
+    """The activity an export names itself, most explicit text first; None when unclear."""
+    for text in texts:
+        text = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', text or '').lower()
+        found = {activity for activity, words in ACTIVITY_WORDS.items() if re.search(words, text)}
+        if found:
+            # "Walk/run" is still a foot recording; foot and wheels together say nothing.
+            return found.pop() if len(found) == 1 else 'foot' if found == {'walk', 'run'} else None
+    return None
+
+
+def suggested_activity(record):
+    """For a recording left on the default; a contributor's own choice is never second-guessed."""
+    if record.get('kind') == 'contours' or record.get('activity', 'auto') != 'auto' or record.get('activitySource') == 'manual':
+        return None
+    return named_activity(record.get('fileName'), record.get('name'))
 
 
 def read_track_xml(content, filename):
@@ -129,7 +204,7 @@ class TrackPoints:
         if len(self.rows) > self.start:
             self.breaks.append(self.start)
 
-    def record(self, document, content, filename, modes=(), names=('name',)):
+    def record(self, document, content, filename, modes=(), names=('name',), kinds=()):
         if len(self.rows) < 3:
             raise ValueError('轨迹至少需要 3 个带有效高程的坐标；仅有经纬度不能重建地形')
         points = np.asarray(self.rows)
@@ -138,6 +213,9 @@ class TrackPoints:
         name = next(((e.text or '').strip() for e in document.iter() if tag(e) in names and (e.text or '').strip()), Path(filename).name)
         summary, arrays = track_record(points, self.breaks, self.times, name, filename, hashlib.sha256(content).hexdigest(), sorted(modes))
         summary['rejectedPoints'] = self.rejected
+        activity = named_activity(*kinds, Path(filename).name, name)
+        if activity:
+            summary.update(activity=activity, activitySource='name')
         return summary, arrays
 
 
@@ -200,7 +278,7 @@ def parse_gpx(content, filename):
         for point in (e for e in segment if tag(e) in ('trkpt', 'rtept')):
             track.add([point.get('lon'), point.get('lat'), child_text(point, 'ele')], parse_time(child_text(point, 'time')))
         track.end()
-    return track.record(document, content, filename, names=('name',))
+    return track.record(document, content, filename, names=('name',), kinds=[e.text for e in document.iter() if tag(e) == 'type'])
 
 
 def parse_tcx(content, filename):
@@ -215,7 +293,7 @@ def parse_tcx(content, filename):
             track.add([child_text(point, 'Position', 'LongitudeDegrees'), child_text(point, 'Position', 'LatitudeDegrees'),
                        child_text(point, 'AltitudeMeters')], parse_time(child_text(point, 'Time')))
         track.end()
-    return track.record(document, content, filename, names=('Name',))
+    return track.record(document, content, filename, names=('Name',), kinds=[e.get('Sport') for e in document.iter() if tag(e) == 'Activity'])
 
 
 def track_record(points, breaks, times, name, file_name, source_sha256, modes):
@@ -348,7 +426,7 @@ def change_track(identifier, owner, expected_version, *, name=None, enabled=None
                 if activity not in travel.travel_model.ACTIVITIES or record.get('kind') == 'contours':
                     raise ValueError('请选择有效的轨迹活动类型；等高线不参与速度学习')
                 if activity != record.get('activity', 'auto'):
-                    record['activity'] = activity; changed = True
+                    record.update(activity=activity, activitySource='manual'); changed = True
             if name is not None and name.strip() != record['name']:
                 if not 1 <= len(name.strip()) <= 120:
                     raise ValueError('轨迹名称须为 1–120 个字符')
@@ -382,7 +460,7 @@ def label_activities(activities, owner, expected_version):
         changed = []
         for identifier, activity in activities.items():
             if records[identifier].get('activity', 'auto') != activity:
-                records[identifier]['activity'] = activity; changed.append(identifier)
+                records[identifier].update(activity=activity, activitySource='manual'); changed.append(identifier)
         if changed:
             source['version'] += 1
             store.atomic_json(root()/'tracks.json', source)
@@ -396,14 +474,13 @@ def rebuild(expected_version, progress=lambda p, m: None, operation_id=None):
             return public_status()
         if source['version'] != expected_version:
             raise Conflict('重建期间又有轨迹更新，请使用最新数据重新重建')
-        if previous.get('sourceVersion') == expected_version and previous.get('schema') == SCHEMA and previous.get('travelSchema') == travel.SCHEMA:
+        if built_from(source, previous):
             return public_status()
         tracks = []
-        for record in source['tracks']:
-            if record['enabled']:
-                with np.load(root()/'tracks'/(record['id']+'.npz'), allow_pickle=False) as data:
-                    tracks.append({**record, 'points': data['points'], 'times': data['times'] if 'times' in data.files else None,
-                                   'breaks': data['breaks'] if 'breaks' in data.files else np.array([0], np.int32)})
+        for record in contributing(source['tracks']):
+            with np.load(root()/'tracks'/(record['id']+'.npz'), allow_pickle=False) as data:
+                tracks.append({**record, 'points': data['points'], 'times': data['times'] if 'times' in data.files else None,
+                               'breaks': data['breaks'] if 'breaks' in data.files else np.array([0], np.int32)})
     progress(10, '按地理位置整理共享轨迹')
     regions, used_ids = [], set()
     groups = spatial_groups(tracks)
@@ -426,14 +503,6 @@ def rebuild(expected_version, progress=lambda p, m: None, operation_id=None):
             continue
         progress(15+int(70*index/max(1, len(groups))), f'校正轨迹高程并重建区域 {index+1}/{len(groups)}')
         metadata, arrays = reconstruct(group)
-        name = f'地形区域 {index+1}'
-        # Built-in place names supply context; reconstruction needs no OSM download.
-        from . import sites
-        for site in sites.builtin():
-            west, south, east, north = site['bbox']
-            lng, lat = metadata['frame']['origin']
-            if west <= lng <= east and south <= lat <= north:
-                name = site['name']; break
         # Published courses pin a model file by name: it is named after its
         # content, so no later reconstruction can ever rewrite those heights.
         digest = hashlib.sha256()
@@ -442,8 +511,9 @@ def rebuild(expected_version, progress=lambda p, m: None, operation_id=None):
         artifact = 'models/'+digest.hexdigest()[:40]+'.npz'
         if not (root()/artifact).exists():
             write_npz(root()/artifact, arrays)
-        regions.append({**metadata, 'id': identifier, 'name': (old or {}).get('name', name), 'inputSignature': signature,
+        regions.append({**metadata, 'id': identifier, 'name': (old or {}).get('name'), 'inputSignature': signature,
                         'fingerprint': fingerprint({'input': signature, 'content': digest.hexdigest()}), 'artifact': artifact})
+    follow_place_names({'regions': regions})
     travel_models = travel.rebuild(tracks, regions, previous.get('travelModels', []), progress)
     with store.LOCK:
         if catalogue()['version'] != expected_version:
@@ -453,9 +523,11 @@ def rebuild(expected_version, progress=lambda p, m: None, operation_id=None):
         for record in [*previous['regions'], *previous.get('history', [])]:
             if record['artifact'] not in current_files and counts.get(record['id'], 0) < 2:
                 history.append(record); current_files.add(record['artifact']); counts[record['id']] = counts.get(record['id'], 0)+1
-        store.atomic_json(root()/'models.json', {'schema': SCHEMA, 'sourceVersion': expected_version,
-                          'regions': regions, 'history': history, 'travelSchema': travel.SCHEMA, 'travelModels': travel_models,
-                          'builtAt': time.time(), 'operationId': operation_id})
+        built = {'schema': SCHEMA, 'sourceVersion': expected_version,
+                 'regions': regions, 'history': history, 'travelSchema': travel.SCHEMA, 'travelModels': travel_models,
+                 'builtAt': time.time(), 'operationId': operation_id}
+        follow_place_names(built)
+        store.atomic_json(root()/'models.json', built)
         try:
             prune_models()
         except (OSError, ValueError):

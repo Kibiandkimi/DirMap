@@ -53,6 +53,12 @@ body.elevation-page { height: auto; min-height: 100dvh; background: #f2f5ee; ove
 .height-track-title h2 { font-size: 13px; margin: 0; }
 .height-track-title h2 span { font-size: 10px; color: #8a9a81; margin-left: 4px; }
 .height-track-title .check-label { font-size: 10px; }
+.height-track-tools { display: flex; align-items: center; gap: 10px; font-size: 10px; color: #7f9376; }
+.height-track-tools select { width: auto; padding: 2px 5px; font-size: 10px; }
+.height-track-group { margin: 12px 3px 7px; font-size: 10px; font-weight: 500; color: #7f9376; }
+.height-track-group:first-child { margin-top: 0; }
+.height-track .height-duplicate { color: #a2702c; }
+.height-suggest { display: block; margin-top: 6px; font-size: 10px; text-align: left; }
 .height-tracks { padding: 8px 15px 17px; max-height: 650px; overflow: auto; }
 .height-track { padding: 12px 11px; border: 1px solid #e5ebde; border-radius: 9px; margin-bottom: 9px; background: #fdfef9; }
 .height-track.disabled { opacity: .7; background: #f1f3eb; }

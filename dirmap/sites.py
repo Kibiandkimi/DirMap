@@ -44,6 +44,16 @@ def available():
     return builtin()+custom()
 
 
+def everywhere():
+    """Built-in places, then every workbench's own, oldest first.
+
+    Shared terrain is named after these. The order must not depend on who
+    is looking, or two workbenches would keep renaming the same region.
+    """
+    added = [site for workspace in store.workspaces() for site in store.read_json(store.workspace_root(workspace)/'sites.json', [])]
+    return builtin()+sorted(added, key=lambda site: (site.get('createdAt', 0), site['id']))
+
+
 def get(site_id):
     for site in available():
         if site['id'] == site_id:

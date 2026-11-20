@@ -10,10 +10,12 @@ import type { HeightGrid, HeightRegion, HeightStatus, HeightTrack, TrackDetail, 
 import { ElevationView } from './elevation-view';
 import { contourStep } from './elevation-layer';
 import { minutes, trackCharts, travelCharts } from './learning-charts';
+import { orderTracks, trackSorts, type TrackSort } from './track-order';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const activities: Record<string, string> = { auto: '自动判断', foot: '徒步（步行 / 跑步 / 交替）', bicycle: '骑行', exclude: '不用于耗时学习' };
 const activityMode = (value: string) => value === 'walk' || value === 'run' ? 'foot' : value;
+const namedActivities: Record<string, string> = { walk: '步行', run: '跑步', foot: '徒步', bicycle: '骑行' };
 let account: AccountState | null = null, status: HeightStatus | null = null, selected = '', loadedFingerprint = '';
 let selectedTrack = new URLSearchParams(location.search).get('track') ?? '', activeGrid: HeightGrid | null = null;
 let detailRequest = 0, detailKey = '', travelRequest = 0, travelKey = '', learningMode = 'foot';
@@ -38,7 +40,7 @@ document.querySelector('#app')!.innerHTML = `
   </section><aside class="height-sidebar"><div class="height-contribute"><h2>贡献轨迹</h2><p>大家共同构建、共同查看。你可以管理自己上传的轨迹。</p><button id="height-upload" class="primary-button wide">＋ 添加轨迹（KML/GPX/TCX）</button><input id="height-files" type="file" accept=".kml,.gpx,.tcx,application/vnd.google-earth.kml+xml,application/gpx+xml" multiple hidden><small>可多选；相同轨迹不会重复计入。</small>
     <div id="height-job" class="height-job hidden" role="status"><progress id="height-job-progress" max="100"></progress><p id="height-job-message"></p></div>
     <div id="height-import-errors" class="height-import-errors"></div><button id="height-rebuild" class="soft-button wide hidden">合并最新轨迹</button></div>
-    <div class="height-track-title"><h2>已贡献轨迹 <span id="height-track-count"></span></h2><label class="check-label"><input id="height-mine" type="checkbox">只看我的</label></div><div id="height-tracks" class="height-tracks"></div>
+    <div class="height-track-title"><h2>已贡献轨迹 <span id="height-track-count"></span></h2><div class="height-track-tools"><label>排序 <select id="height-sort" aria-label="已贡献轨迹的排序">${Object.entries(trackSorts).map(([value, name]) => `<option value="${value}">${name}</option>`).join('')}</select></label><label class="check-label"><input id="height-mine" type="checkbox">只看我的</label></div></div><div id="height-tracks" class="height-tracks"></div>
   </aside></div></main><div id="height-toast" class="toast hidden" role="status"></div>`;
 
 const viewer = new ElevationView($<HTMLCanvasElement>('height-canvas'), $<HTMLCanvasElement>('height-map-canvas'));
@@ -90,7 +92,8 @@ async function watchJob(job: { id: string } | null) {
 }
 function renderTracks() {
   const onlyMine = $<HTMLInputElement>('height-mine').checked;
-  const tracks = [...(status?.tracks ?? [])].filter(t => !onlyMine || t.ownerId === account?.user?.id).sort((a, b) => b.createdAt - a.createdAt);
+  const tracks = orderTracks((status?.tracks ?? []).filter(t => !onlyMine || t.ownerId === account?.user?.id), $<HTMLSelectElement>('height-sort').value as TrackSort);
+  const firstContours = tracks.find(t => t.kind === 'contours'), recordings = tracks.some(t => t.kind !== 'contours');
   $('height-track-count').textContent = `${status?.tracks.length ?? 0}`;
   $<HTMLSelectElement>('height-track-select').innerHTML = '<option value="">整个地区 · 所有贡献</option>' + tracks.map(t => `<option value="${e(t.id)}" ${selectedTrack === t.id ? 'selected' : ''}>${e(t.name)}${t.enabled ? '' : '（已停用）'}</option>`).join('');
   $('height-tracks').innerHTML = tracks.map(track => {
@@ -100,7 +103,10 @@ function renderTracks() {
     const shape = track.kind === 'contours' && track.heightReference === 'shape';
     const relative = track.kind === 'contours' && track.heightReference === 'relative';
     const recorded = track.recordedAt ? new Date(track.recordedAt * 1000).toLocaleString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
-    return `<article class="height-track ${track.enabled ? '' : 'disabled'} ${track.id === selectedTrack ? 'selected' : ''}" data-track="${e(track.id)}"><div class="height-track-heading"><strong>${e(track.name)}</strong><span>${mine ? '我的' : e(track.ownerName)}</span></div><p>${e(region?.name ?? '等待合并')} · ${track.kind === 'contours' ? `${track.contourCount ?? ''} 条${shape ? '自动识别' : relative ? '相对标高' : '已知标高'}等高线 · ` : ''}${track.pointCount.toLocaleString()} 点${recorded ? ` · 记录于 ${e(recorded)}` : ''}</p><p>${shape ? '自动约束沿线同高，无需逐条标高' : `${relative ? '标注高差' : '记录高程'} ${track.minHeightM.toFixed(1)}–${track.maxHeightM.toFixed(1)} m`}${aligned?.anchored === false ? ' · 等待重叠轨迹或已知标高' : ''}${typeof correction === 'number' && Math.abs(correction) >= .1 ? ` · ${relative ? '整体对齐' : '平均校正'} ${correction > 0 ? '+' : ''}${correction.toFixed(1)} m` : ''}${drift >= 1 ? ` · 期间漂移约 ${drift.toFixed(1)} m` : ''}</p>${mine ? `<div class="height-track-actions"><label class="check-label"><input type="checkbox" data-track-enable="${e(track.id)}" ${track.enabled ? 'checked' : ''}>参与重建</label><button data-track-name="${e(track.id)}" class="text-button">改名</button><button data-track-delete="${e(track.id)}" class="text-button danger">删除</button></div>` : `<span class="height-readonly">${track.enabled ? '已分享，参与共同重建' : '贡献者已停用'}</span>`}<button class="soft-button height-track-select" data-track-select="${e(track.id)}" aria-pressed="${track.id === selectedTrack}">${track.id === selectedTrack ? '正在查看此贡献' : '单独查看贡献'}</button></article>`;
+    const used = track.duplicateOf ? status?.tracks.find(t => t.id === track.duplicateOf) : null;
+    const duplicate = track.duplicateOf ? `<p class="height-duplicate">同一张地图的等高线已由${used ? `“${e(used.name)}”（${used.ownerId === account?.user?.id ? '我的' : e(used.ownerName)}）` : '另一份贡献'}计入，这份不重复参与重建。</p>` : '';
+    const heading = track === firstContours ? '<h3 class="height-track-group">地图等高线</h3>' : track === tracks[0] && firstContours && recordings ? '<h3 class="height-track-group">轨迹记录</h3>' : '';
+    return `${heading}<article class="height-track ${track.enabled && !track.duplicateOf ? '' : 'disabled'} ${track.id === selectedTrack ? 'selected' : ''}" data-track="${e(track.id)}"><div class="height-track-heading"><strong>${e(track.name)}</strong><span>${mine ? '我的' : e(track.ownerName)}</span></div><p>${e(region?.name ?? '等待合并')} · ${track.kind === 'contours' ? `${track.contourCount ?? ''} 条${shape ? '自动识别' : relative ? '相对标高' : '已知标高'}等高线 · ` : ''}${track.pointCount.toLocaleString()} 点${recorded ? ` · 记录于 ${e(recorded)}` : ''}</p><p>${shape ? '自动约束沿线同高，无需逐条标高' : `${relative ? '标注高差' : '记录高程'} ${track.minHeightM.toFixed(1)}–${track.maxHeightM.toFixed(1)} m`}${aligned?.anchored === false ? ' · 等待重叠轨迹或已知标高' : ''}${typeof correction === 'number' && Math.abs(correction) >= .1 ? ` · ${relative ? '整体对齐' : '平均校正'} ${correction > 0 ? '+' : ''}${correction.toFixed(1)} m` : ''}${drift >= 1 ? ` · 期间漂移约 ${drift.toFixed(1)} m` : ''}</p>${duplicate}${mine ? `<div class="height-track-actions"><label class="check-label"><input type="checkbox" data-track-enable="${e(track.id)}" ${track.enabled ? 'checked' : ''}>参与重建</label><button data-track-name="${e(track.id)}" class="text-button">改名</button><button data-track-delete="${e(track.id)}" class="text-button danger">删除</button></div>` : `<span class="height-readonly">${track.duplicateOf ? '已分享，重复部分不计入' : track.enabled ? '已分享，参与共同重建' : '贡献者已停用'}</span>`}<button class="soft-button height-track-select" data-track-select="${e(track.id)}" aria-pressed="${track.id === selectedTrack}">${track.id === selectedTrack ? '正在查看此贡献' : '单独查看贡献'}</button></article>`;
   }).join('') || `<p class="muted">${onlyMine ? '你还没有贡献轨迹。' : '还没有高程轨迹。添加带海拔的 KML、GPX 或 TCX 即可开始。'}</p>`;
   for (const track of tracks) {
     if (track.kind === 'contours') continue;
@@ -108,7 +114,8 @@ function renderTracks() {
     const speed = track.speedLearning, activity = activityMode(track.activity ?? 'auto');
     const inferred = activityMode(speed?.inferredActivity ?? 'unknown');
     const label = activity !== 'auto' ? activities[activity] : inferred === 'foot' ? '推测为徒步（跑走不区分）' : ['running_or_cycling_ambiguous', 'foot_or_bicycle_ambiguous'].includes(speed?.reason ?? '') ? '徒步 / 骑行待确认' : speed ? '暂无有效移动时间' : '等待分析';
-    card.insertAdjacentHTML('beforeend', `<p class="track-speed">${e(label)}${speed?.medianSpeedMps != null ? ` · 移动速度中位 ${speed.medianSpeedMps.toFixed(2)} m/s` : ''}${speed?.observations ? `<br>可用移动片段 ${speed.observations} 个 · 已剔除约 ${Math.round(speed.stoppedSec)} 秒停留` : '<br>暂无带有效时间的移动片段'}</p>${track.ownerId === account?.user?.id ? `<label class="height-activity">活动类型<select data-track-activity="${e(track.id)}" aria-label="${e(track.name)}的活动类型">${Object.entries(activities).map(([value, name]) => `<option value="${value}" ${activity === value ? 'selected' : ''}>${name}</option>`).join('')}</select></label>` : ''}`);
+    const suggested = track.ownerId === account?.user?.id && track.suggestedActivity ? `<button class="text-button height-suggest" data-track-suggest="${e(track.id)}" data-activity="${e(track.suggestedActivity)}">名称含“${namedActivities[track.suggestedActivity] ?? ''}”，设为${activities[activityMode(track.suggestedActivity)].split('（')[0]}</button>` : '';
+    card.insertAdjacentHTML('beforeend', `<p class="track-speed">${e(label)}${track.activitySource === 'name' && activity !== 'auto' ? `（按名称识别为${namedActivities[track.activity ?? ''] ?? ''}）` : ''}${speed?.medianSpeedMps != null ? ` · 移动速度中位 ${speed.medianSpeedMps.toFixed(2)} m/s` : ''}${speed?.observations ? `<br>可用移动片段 ${speed.observations} 个 · 已剔除约 ${Math.round(speed.stoppedSec)} 秒停留` : '<br>暂无带有效时间的移动片段'}</p>${track.ownerId === account?.user?.id ? `<label class="height-activity">活动类型<select data-track-activity="${e(track.id)}" aria-label="${e(track.name)}的活动类型">${Object.entries(activities).map(([value, name]) => `<option value="${value}" ${activity === value ? 'selected' : ''}>${name}</option>`).join('')}</select></label>${suggested}` : ''}`);
   }
 }
 function drawTravel() {
@@ -255,6 +262,7 @@ $('height-region').onchange = event => { selected = (event.target as HTMLSelectE
 $('height-track-select').onchange = event => void selectTrack((event.target as HTMLSelectElement).value);
 $('height-show-all').onclick = () => void selectTrack('');
 $('height-mine').onchange = renderTracks;
+$('height-sort').onchange = () => { remember('height-sort', $<HTMLSelectElement>('height-sort').value); renderTracks(); };
 $('height-upload').onclick = () => { if (requireAccount()) $<HTMLInputElement>('height-files').click(); };
 $<HTMLInputElement>('height-files').onchange = async event => {
   const input = event.target as HTMLInputElement, files = Array.from(input.files ?? []); if (!files.length || !requireAccount()) return;
@@ -283,6 +291,12 @@ $('height-tracks').addEventListener('change', async event => {
 $('height-tracks').addEventListener('click', event => {
   const selection = (event.target as HTMLElement).closest<HTMLElement>('[data-track-select]');
   if (selection) { void selectTrack(selection.dataset.trackSelect!); $('height-selection').scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+  const suggestion = (event.target as HTMLElement).closest<HTMLElement>('[data-track-suggest]');
+  if (suggestion) {
+    const track = status?.tracks.find(t => t.id === suggestion.dataset.trackSuggest);
+    if (track && requireAccount()) void editTrack(track, { activity: suggestion.dataset.activity }).catch(async error => { notify((error as Error).message, true); await refresh().catch(() => {}); });
+    return;
+  }
   const target = (event.target as HTMLElement).closest<HTMLElement>('[data-track-name],[data-track-delete]');
   const track = status?.tracks.find(t => t.id === (target?.dataset.trackName ?? target?.dataset.trackDelete));
   if (!track || !requireAccount()) return;
@@ -346,6 +360,7 @@ $('height-overlay-opacity').oninput = event => {
 };
 async function start() {
   account = await fetchAccount(); if (account) setWorkbench(account);
+  const sort = remembered('height-sort'); if (sort && sort in trackSorts) $<HTMLSelectElement>('height-sort').value = sort;
   renderAccountChip($('height-account'), account, notify); watchAccountChanges(() => location.reload());
   if (!viewer.supports3D) { $<HTMLButtonElement>('height-3d').disabled = true; switchMode('map'); }
   if (account) {

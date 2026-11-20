@@ -58,7 +58,10 @@ test('shared terrain is public to read, rebuilt from a contributor\'s walks, and
   await expect(card).toContainText('大沙河公园 晨走'); await expect(card).toContainText('我的');
   await expect(card).toContainText('记录于');
   await expect(page.locator('#height-travel')).toContainText('路线耗时学习');
-  await expect(card.locator('[data-track-activity]')).toHaveValue('auto');
+  // "park-walk.kml" names its own activity.
+  await expect(card.locator('[data-track-activity]')).toHaveValue('foot');
+  await expect(card).toContainText('按名称识别为步行');
+  await expect(page.locator('#height-sort')).toHaveValue('time');
   await card.locator('[data-track-activity]').selectOption('bicycle');
   await expect.poll(async () => (await (await page.request.get('/api/elevation')).json()).tracks[0].speedLearning?.inferredActivity).toBe('bicycle');
   await expect(page.locator('#height-travel')).toContainText('骑行');
