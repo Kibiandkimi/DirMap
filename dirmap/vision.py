@@ -17,7 +17,7 @@ from .stairs import detect_stairs
 from .hatching import lower_level_hatching
 from .protocol import TERRAIN_SCHEMA
 from .images import read_map_image
-from .sheet import photo_regions, numbered_panels, cartographic_image, photograph_mask, label_photos, link_photos, fill_panel_gaps
+from .sheet import photo_regions, numbered_panels, cartographic_image, photograph_mask, label_photos, label_last_photo, link_photos, fill_panel_gaps
 from .network_registration import map_footprint
 from .contours import extract as extract_contours
 from .point_symbols import recover_point_ink
@@ -505,6 +505,7 @@ def analyze(image, labeler=None):
     ocr = labeler(masks['purple'], controls, masks['course_text']) if labeler else None
     if labeler:
         label_photos(original, photos, controls)
+        label_last_photo(photos, controls)
     link_photos(photos, controls)
     features = registration_features(image, controls, masks)
     annotations = annotation_mask(masks['purple'], controls, masks['course_text'])

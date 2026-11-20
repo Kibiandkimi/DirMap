@@ -14,7 +14,7 @@ export interface Portal { id: string; label: string; fromSurface: string; toSurf
 export interface Anchor { pixel: Pixel; lnglat: Pixel; purpose: 'fit' | 'validation' }
 export interface SheetPhoto {
   id: string; label: string | null; controlId?: string | null; pixelBox: [number, number, number, number];
-  labelSource: 'unread' | 'tesseract' | 'sheet_glyphs' | 'manual'; confidence?: number;
+  labelSource: 'unread' | 'tesseract' | 'sheet_glyphs' | 'elimination' | 'manual'; confidence?: number;
 }
 export interface MapContour { id: string; pixels: Pixel[]; closed: boolean; lengthPx: number; heightM: number | null }
 export type ContourHeightReference = 'reference' | 'relative';

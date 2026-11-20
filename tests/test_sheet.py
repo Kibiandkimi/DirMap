@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from dirmap.sheet import photo_regions, numbered_panels, fill_panel_gaps, cartographic_image, link_photos, reconcile_photos, save_photos, archived_photo
+from dirmap.sheet import photo_regions, numbered_panels, fill_panel_gaps, label_last_photo, cartographic_image, link_photos, reconcile_photos, save_photos, archived_photo
 from dirmap.images import read_map_image
 from dirmap.vision import colour_masks
 
@@ -142,3 +142,71 @@ def test_park_and_campus_olive_are_restricted_but_bright_green_is_traversable():
     masks = colour_masks(image)
     np.testing.assert_array_equal(masks['olive'][0] > 0, [True, True, True, True, False, False, False])
     assert np.all(masks['green'][0, 4:] > 0)
+
+
+def framed_album(pale):
+    # Cards share course-coloured frame rules, as on a printed course sheet.
+    image = np.full((760, 900, 3), 255, np.uint8)
+    rng = np.random.default_rng(19)
+    purple = (202, 49, 189)
+    boxes = [[60+col*184, 60+row*154, 240+col*184, 210+row*154] for row in range(4) for col in range(2)]
+    for x0, y0, x1, y1 in boxes:
+        image[y0:y1, x0:x1] = rng.integers(40, 205, (y1-y0, x1-x0, 3), dtype=np.uint8)
+        cv2.rectangle(image, (x0-3, y0-3), (x1+2, y1+2), purple, 2)
+    for index, side in pale.items():
+        x0, y0, x1, y1 = boxes[index]
+        if side == 'top':
+            image[y0:y0+34, x0:x1] = 250  # overcast sky
+        else:
+            image[y0:y1, x1-30:x1] = 250  # a whitewashed wall
+    return image, boxes
+
+
+def test_pale_photo_margins_inside_a_frame_are_not_cut_off_as_gutter():
+    image, boxes = framed_album({3: 'top', 6: 'right'})
+    photos = photo_regions(image)
+    assert len(photos) == 8
+    assert all(max(overlap(box, p['pixelBox']) for p in photos) > .93 for box in boxes)
+
+
+def test_a_card_that_really_is_narrower_keeps_its_own_edges():
+    image, boxes = framed_album({})
+    x0, y0, x1, y1 = boxes[7]
+    image[y0-6:y1+6, x0-6:x1+6] = 255
+    boxes[7] = [x0, y0, x1-34, y1]
+    image[y0:y1, x0:x1-34] = np.random.default_rng(3).integers(40, 205, (y1-y0, x1-x0-34, 3), dtype=np.uint8)
+    cv2.rectangle(image, (x0-3, y0-3), (x1-34+2, y1+2), (202, 49, 189), 2)
+    photos = photo_regions(image)
+    assert max(overlap(boxes[7], p['pixelBox']) for p in photos) > .93
+
+
+def test_card_numbers_are_found_when_the_second_digit_sits_higher():
+    image = np.full((900, 1400, 3), 255, np.uint8)
+    rng = np.random.default_rng(81)
+    purple = (202, 49, 189)
+    boxes = [[600+i*185, 220, 770+i*185, 360] for i in range(4)] + [[30, 610, 200, 750], [1080, 610, 1250, 750]]
+    for i, (x0, y0, x1, y1) in enumerate(boxes):
+        grey = rng.integers(40, 205, (y1-y0, x1-x0), dtype=np.uint8)
+        image[y0:y1, x0:x1] = grey[:, :, None]
+        cv2.putText(image, '3', (x1-45, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 1., purple, 2, cv2.LINE_AA)
+        cv2.putText(image, str(1+i), (x1-24, y1-12), cv2.FONT_HERSHEY_SIMPLEX, 1., purple, 2, cv2.LINE_AA)
+    controls = [{'pixel': [300, 400], 'radiusPx': 22}, {'pixel': [550, 520], 'radiusPx': 22}, {'pixel': [900, 500], 'radiusPx': 22}]
+    for control in controls:
+        cv2.circle(image, tuple(control['pixel']), 22, purple, 3)
+    completed = numbered_panels(image, photo_regions(image), controls)
+    assert len(completed) == 6
+    assert all(max(overlap(box, p['pixelBox']) for p in completed) > .8 for box in boxes)
+
+
+def test_only_a_single_leftover_card_takes_the_single_leftover_number():
+    controls = [{'id': f'c{n}', 'label': str(n), 'role': 'control'} for n in range(31, 36)]
+    photos = [{'id': f'photo-{n}', 'label': str(n), 'labelSource': 'tesseract'} for n in range(31, 35)]
+    photos.append({'id': 'photo-9', 'label': '3', 'labelSource': 'tesseract', 'labelConfidence': .96})
+    label_last_photo(photos, controls)
+    assert photos[-1]['label'] == '35' and photos[-1]['labelSource'] == 'elimination' and photos[-1]['labelConfidence'] < .6
+    photos[-1].update(label=None, labelSource='unread'); photos[0].update(label=None, labelSource='unread')
+    label_last_photo(photos, controls)
+    assert photos[0]['label'] is None and photos[-1]['label'] is None  # two leftovers: order would be a guess
+    photos[0].update(label='31'); del photos[1]
+    label_last_photo(photos, controls)
+    assert photos[-1]['label'] is None  # a card is undetected, so the spare number may be its own
