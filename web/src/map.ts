@@ -243,7 +243,7 @@ export class CampusMap {
       if (a.offsetM < .1) continue;
       const feature = new Feature({ geometry: new Point(fromLonLat(a.lnglat)), controlId: a.controlId });
       feature.setStyle(new Style({ image: new Circle({ radius: 5, fill: new Fill({ color: '#e58824' }), stroke: new Stroke({ color: '#fff', width: 2 }) }),
-        text: new Text({ text: a.automatic ? '建议到访' : '到访', offsetY: 16, font: '11px sans-serif', fill: new Fill({ color: '#864809' }), stroke: new Stroke({ color: '#fff', width: 3 }) }) }));
+        text: new Text({ text: a.estimated ? '估计到访' : a.automatic ? '建议到访' : '到访', offsetY: 16, font: '11px sans-serif', fill: new Fill({ color: '#864809' }), stroke: new Stroke({ color: '#fff', width: 3 }) }) }));
       this.approaches.addFeature(feature);
     }
   }

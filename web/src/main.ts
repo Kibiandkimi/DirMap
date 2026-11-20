@@ -521,6 +521,7 @@ async function task(action: () => Promise<void>) {
   try { await action(); } catch (error) { notify(error instanceof Error ? error.message : String(error), true); $('job-status').classList.add('hidden'); }
   finally { busy = false; syncTaskButtons(); void renderJobs().catch(() => {}); }
 }
+let reviewHints: Plan | null = null;
 function resetPlan() { planRevision++; plan = null; selectedTeam = null; campusMap.setRoutes([]); campusMap.setApproaches([]); $('route-results').innerHTML = ''; $('plan-errors').innerHTML = ''; $('publish-section').classList.add('hidden'); }
 function rulesKey() { return workbenchKey('rules:' + (catalog.maps.find(m => m.id === activeId)?.sha256 ?? activeId)); }
 function restoreAutoTeamFields(settings: Pick<AutoTeamRequest, 'minPeoplePerTeam' | 'maxTeams' | 'targetGainFraction'>) {
@@ -774,6 +775,9 @@ async function saveEdits(controls: Control[], edits: TerrainEdit[], surfaces?: S
 }
 function openEditor(mode: 'inspect' | 'close' | 'anchor' = 'inspect', id: string | null = null) {
   if (!state) { notify('请先识别原图'); return; }
+  // Saving one correction clears the plan; the other suggestions of that
+  // plan stay available so several targets can be settled before replanning.
+  const hints = plan ?? (reviewHints?.assetId === state.assetId ? reviewHints : null);
   mapPicker.cancel();
   const source = state;
   new PixelEditor(source, saveEdits, pixel => { void (async () => {
@@ -785,7 +789,8 @@ function openEditor(mode: 'inspect' | 'close' | 'anchor' = 'inspect', id: string
     if (!lnglat || state !== source) return;
     anchors.push({ pixel, lnglat, purpose }); renderAnchors(); notify('同名点已添加，地图上保留编号标记');
   })();
-  }, plan?.approaches ?? [], undefined, plan?.unresolved?.flatMap(issue => (issue.candidates ?? []).map(choice => ({ ...choice, controlId: issue.id }))) ?? []).open(mode, id);
+  }, hints?.approaches ?? [], undefined, [...(hints?.unresolved ?? []).flatMap(issue => (issue.candidates ?? []).map(choice => ({ ...choice, controlId: issue.id }))),
+    ...(hints?.approaches ?? []).flatMap(a => (a.choices ?? []).map(choice => ({ ...choice, controlId: a.controlId })))]).open(mode, id);
 }
 type FieldCheckReport = { checks: { id: string; errorM: number | null; accuracyM: number; usable: boolean; insideRegistration: boolean; recordedAt: number; receivedAt?: number; pixelFrameMatches?: boolean; lnglat: Pixel; predictedLnglat: Pixel | null }[];
   summary: { count: number; usable: number; medianM?: number; p95M?: number; maxM?: number; accuracyMedianM?: number; meetsThresholds?: boolean;
@@ -856,6 +861,7 @@ function groupPreview() {
 }
 function showPlan(result: Plan) {
   plan = result;
+  reviewHints = result;
   campusMap.setApproaches(result.approaches ?? []);
   if (result.status === 'NEEDS_REVIEW') {
     $('plan-errors').innerHTML = `<div class="notice-card"><strong>这些位置需要核对后再规划</strong>${result.unresolved!.map(item => `<p>${e(state?.controls.find(c => c.id === item.id)?.label ?? ({ start: '起点', finish: '终点' }[item.id] ?? item.id))}：${e(item.message)}${state?.controls.some(c => c.id === item.id) ? ` <button data-control-edit="${e(item.id)}" class="text-button">原图修正 ↗</button>` : ''}</p>`).join('')}</div>`;
@@ -881,10 +887,24 @@ function showPlan(result: Plan) {
     persistRules();
     $('route-results').insertAdjacentHTML('afterbegin', teamComparisonHtml(result.teamRecommendation));
   }
-  const suggestions = result.approaches?.filter(a => a.automatic) ?? [];
+  const suggestions = [...(result.approaches?.filter(a => a.automatic) ?? [])].sort((a, b) => Number(b.estimated ?? false)-Number(a.estimated ?? false) || b.offsetM-a.offsetM);
   if (suggestions.length) {
-    $('route-results').insertAdjacentHTML('afterbegin', `<div class="notice-card"><strong>${suggestions.length} 处到访位置建议</strong><p>路线停在可通行的地物外沿；紫色圈心保持原位。请核对橙色到访标记。</p>${suggestions.map(a => `<p>${e(state?.controls.find(c => c.id === a.controlId)?.label)}：距圈心 ${a.offsetM.toFixed(1)} m <button class="text-button" data-approach-review="${e(a.controlId)}">在原图核对 ↗</button></p>`).join('')}</div>`);
+    const estimated = suggestions.filter(a => a.estimated).length;
+    const label = (id: string) => e(state?.controls.find(c => c.id === id)?.label ?? id);
+    $('route-results').insertAdjacentHTML('afterbegin', `<div class="notice-card"><strong>${suggestions.length} 处到访位置建议</strong><p>路线已可使用：停在可通行的地物外沿，紫色圈心保持原位。${estimated ? `其中 ${estimated} 处无法判定到访侧，先取最近的可到达处（标为“估计”），偏离较大的请优先核对。` : '请核对橙色到访标记。'}</p><button id="adopt-approaches" class="soft-button">全部采用并重新规划</button>${suggestions.map(a => `<p>${label(a.controlId)}：${a.estimated ? '估计，' : ''}距圈心 ${a.offsetM.toFixed(1)} m${a.estimated && a.reason ? `<small class="muted">（${e(a.reason)}）</small>` : ''} <button class="text-button" data-approach-review="${e(a.controlId)}">在原图核对 ↗</button></p>`).join('')}</div>`);
     document.querySelectorAll<HTMLButtonElement>('[data-approach-review]').forEach(button => { button.onclick = () => openEditor('inspect', button.dataset.approachReview!); });
+    // One step for the whole list: confirming each target separately would
+    // need a new plan between every two of them.
+    $('adopt-approaches').onclick = () => task(async () => {
+      await saveEdits(state!.controls.map(c => {
+        const approach = suggestions.find(a => a.controlId === c.id);
+        return approach ? { ...c, approachPixel: approach.pixel, surfaceId: approach.surfaceId ?? c.surfaceId } : c;
+      }), state!.edits);
+      $('plan-button').click();
+    });
+  }
+  if (result.movedEndpoints?.length) {
+    $('route-results').insertAdjacentHTML('afterbegin', `<div class="notice-card"><strong>起终点已移到最近的可通行处</strong>${result.movedEndpoints.map(item => `<p>${item.id === 'start' ? '起点' : '终点'}：移动 ${item.offsetM.toFixed(1)} m<small class="muted">（${e(item.message)}）</small></p>`).join('')}</div>`);
   }
   $('export-route').onclick = () => download('dirmap-routes.geojson', { type: 'FeatureCollection', features: result.routes.map(r => ({ type: 'Feature', properties: { team: r.teamId, distanceM: r.distanceM, durationSec: r.durationSec, graphHash: result.graphHash }, geometry: { type: 'LineString', coordinates: r.geometry } })) });
   for (const card of Array.from($('route-results').querySelectorAll<HTMLElement>('.route-card'))) {

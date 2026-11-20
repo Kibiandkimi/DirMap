@@ -19,10 +19,15 @@ test('phone reference cards, approach previews and released photos work offline'
     const planning = page.waitForResponse(r => new URL(r.url()).pathname === '/api/plans' && r.request().method() === 'POST');
     await page.locator('#plan-button').click();
     const result = await finished(page, await (await planning).json());
-    await expect(page.locator('#plan-errors')).toContainText('32', { timeout: 30000 });
+    // An undecidable arrival no longer blocks the plan: the route uses the
+    // nearest reachable ground and the sides stay offered for review.
+    await expect(page.locator('#route-results .route-card').first()).toBeVisible({ timeout: 30000 });
+    await expect(page.locator('#plan-errors')).toBeEmpty();
+    await expect(page.locator('#adopt-approaches')).toBeVisible();
     const target = state.controls.find((c: any) => c.label === '32');
-    expect(result.unresolved.find((c: any) => c.id === target.id).candidates?.length, JSON.stringify(result.unresolved)).toBeGreaterThan(0);
-    await page.locator(`#plan-errors [data-control-edit="${target.id}"]`).click();
+    const estimate = result.approaches.find((a: any) => a.controlId === target.id);
+    expect(estimate.estimated && estimate.choices.length, JSON.stringify(result.approaches)).toBeGreaterThan(0);
+    await page.locator(`[data-approach-review="${target.id}"]`).click();
     await expect(page.locator('[data-approach-choice="0"]')).toBeVisible();
     const reference = page.getByRole('button', { name: '查看目标 32 的参考照片', exact: true });
     await expect(reference).toBeInViewport();

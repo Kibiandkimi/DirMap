@@ -1170,7 +1170,7 @@ def release(request: ReleaseRequest):
         frozen = plan.get('elevationSnapshot') or service.elevation_routing.snapshot(state, False)
         if not service.elevation_routing.available(frozen):
             raise ValueError('这份路线所用的共享地形快照已清理，请重新生成路线')
-        if service.get_graph(state, elevation_snapshot=frozen).content_hash != plan['graphHash']:
+        if service.get_graph(state, elevation_snapshot=frozen, measured_only=plan.get('registrationScope') != 'sheet').content_hash != plan['graphHash']:
             raise ValueError('通行算法已更新，请重新生成并核验路线')
         release_id = uuid.uuid4().hex
         site = sites.get(store.site_of(store.get_asset(request.assetId)))

@@ -338,7 +338,7 @@ def _uniform_shortcuts(costs, owners, pixels, positions, cell_sizes, terrain, re
     height, width = costs.shape
     globally_affine = np.allclose(registration.target, affine_points(registration.affine, registration.source),
                                   rtol=0, atol=1e-9)
-    pieces = None if globally_affine else registration.tri.find_simplex(pixels)
+    pieces = None if globally_affine else registration.pieces(pixels)
     sources, targets, distances, weights = [], [], [], []
     for size in np.unique(cell_sizes).astype(int):
         ids = np.flatnonzero(cell_sizes == size)
@@ -373,6 +373,14 @@ def _uniform_shortcuts(costs, owners, pixels, positions, cell_sizes, terrain, re
     return np.concatenate(sources), np.concatenate(targets), np.concatenate(distances), np.concatenate(weights)
 
 
+def domain_signature(registration):
+    """Distinguish a whole-sheet graph from the same fit limited to its landmarks."""
+    if getattr(registration, 'outer', None) is None:
+        return b''
+    domain = getattr(registration, 'domain', None)
+    return b'sheet:'+(b'all' if domain is None else hashlib.sha256(np.ascontiguousarray(domain, np.uint8).data).digest())
+
+
 def _quadtree_graph(costs, registration, source_hash, edits, step):
     """Merge fully free homogeneous squares; split mixed cells to one pixel.
 
@@ -383,15 +391,21 @@ def _quadtree_graph(costs, registration, source_hash, edits, step):
     if step & (step-1):
         raise ValueError('自适应网格步长必须是 1、2、4、8 或 16')
     height, width = costs.shape
-    if registration.tri is None:
-        raise ValueError('缺少有效配准范围')
-    domain = np.zeros((height, width), np.uint8)
-    hull = cv2.convexHull(registration.source.astype(np.float32))
-    cv2.fillConvexPoly(domain, np.rint(hull).astype(np.int32), 1)
-    eroded = cv2.erode(domain, np.ones((3, 3), np.uint8))
-    y, x = np.nonzero(domain-eroded)
-    if len(x):
-        domain[y, x] = registration.tri.find_simplex(np.column_stack((x, y))) >= 0
+    if getattr(registration, 'outer', None) is not None:
+        # A whole-sheet registration routes over the printed map, not only
+        # between the matched landmarks; the blank page margin stays out.
+        domain = getattr(registration, 'domain', None)
+        domain = np.ones((height, width), np.uint8) if domain is None else np.asarray(domain, np.uint8)
+    else:
+        if registration.tri is None:
+            raise ValueError('缺少有效配准范围')
+        domain = np.zeros((height, width), np.uint8)
+        hull = cv2.convexHull(registration.source.astype(np.float32))
+        cv2.fillConvexPoly(domain, np.rint(hull).astype(np.int32), 1)
+        eroded = cv2.erode(domain, np.ones((3, 3), np.uint8))
+        y, x = np.nonzero(domain-eroded)
+        if len(x):
+            domain[y, x] = registration.tri.find_simplex(np.column_stack((x, y))) >= 0
     padded_h = (height+step-1)//step*step
     padded_w = (width+step-1)//step*step
     padded = np.zeros((padded_h, padded_w), np.float32)
@@ -462,6 +476,7 @@ def _quadtree_graph(costs, registration, source_hash, edits, step):
     del a, b, lengths, weights, sa, sb, slengths, sweights
     digest = hashlib.sha256(json.dumps({'source': source_hash, 'registration': registration.as_dict(),
                                         'edits': edits, 'step': step, 'schema': ROUTING_SCHEMA}, sort_keys=True).encode())
+    digest.update(domain_signature(registration))
     digest.update(np.ascontiguousarray(costs).data)  # same hash as appending tobytes(), without the copy
     result = RasterGraph(weighted, distances, pixels, positions, costs, digest.hexdigest()[:20], step, True)
     result.cell_sizes = cell_sizes
@@ -469,16 +484,53 @@ def _quadtree_graph(costs, registration, source_hash, edits, step):
     return result
 
 
+def _estimated_arrival(graph, registration, endpoint, component, candidates, limit_m=150.):
+    """The nearest ground the course can reach, for a target no rule could place.
+
+    A class that has just been handed the map needs a route now. The circle
+    stays where it is printed; the arrival is flagged as an estimate and can
+    be corrected afterwards. It is the closest point of the connected
+    network, so no wall or forbidden area is crossed to get there.
+    """
+    point = np.asarray(endpoint.get('approachPixel') or endpoint['pixel'], float)
+    target, valid = registration.forward([endpoint['pixel']])
+    if not valid[0] or not np.isfinite(point).all():
+        return None
+    base = getattr(graph, 'base_node_count', len(graph.pixels))
+    if component is None:
+        component = int(np.bincount(graph.components[:base]).argmax())
+    node = next((n for c in candidates for n in [graph.node_at(np.asarray(c['pixel'], float), max_distance_px=1)]
+                 if n is not None and graph.components[n] == component), None)
+    if node is None:
+        trees = graph.__dict__.setdefault('_component_trees', {})
+        if component not in trees:
+            trees.clear()  # one network at a time: these indexes are as large as the graph's own
+            members = np.flatnonzero(graph.components[:base] == component)
+            trees[component] = members, cKDTree(graph.pixels[members])
+        members, tree = trees[component]
+        if not len(members):
+            return None
+        node = int(members[tree.query(point)[1]])
+    world = graph.local[node]
+    offset = float(np.linalg.norm(world-target[0]))
+    if offset > limit_m:
+        return None
+    return node, world, {'targetPixel': list(endpoint['pixel']), 'pixel': graph.pixels[node].astype(float).tolist(),
+                         'method': 'nearest_reachable', 'automatic': True, 'estimated': True, 'offsetM': offset,
+                         'surfaceId': 'ground', 'targetLocal': target[0]}
+
+
 def plan_matrix(graph, controls, start_pixel, finish_pixel, registration, metric='time', start_surface=None, finish_surface=None,
-                frame=None):
+                frame=None, estimates=False):
     frame = frame or Frame()
     endpoints = [{'id': 'start', 'pixel': start_pixel, 'surfaceId': start_surface}, *controls,
                  {'id': 'finish', 'pixel': finish_pixel, 'surfaceId': finish_surface}]
-    nodes, points, unresolved, approaches = [], [], [], []
+    nodes, points, unresolved, approaches, moved = [], [], [], [], []
     start_component = None
     resolver = getattr(graph, 'access_resolver', None)
     for endpoint in endpoints:
         pixel = endpoint.get('approachPixel') or endpoint['pixel']
+        surface = None
         try:
             surface = graph.resolve_surface(pixel, endpoint.get('surfaceId'))
             endpoint = {**endpoint, 'surfaceId': surface}
@@ -506,21 +558,57 @@ def plan_matrix(graph, controls, start_pixel, finish_pixel, registration, metric
                         'surfaceId': surface, 'offsetM': float(np.linalg.norm(world[0]-exact[0])) if valid[0] else None,
                         'lnglat': frame.to_lnglat(world[0]).tolist(), 'targetLnglat': frame.to_lnglat(exact[0]).tolist() if valid[0] else None})
             if endpoint['id'] == 'start':
+                sizes = np.bincount(graph.components[:getattr(graph, 'base_node_count', len(graph.pixels))])
+                if estimates and graph.components[node] < len(sizes) and sizes[graph.components[node]] < .2*sizes.max():
+                    # An enclosed forecourt must not pull every target into it.
+                    raise ValueError('所选位置在一小块封闭区域内')
                 start_component = graph.components[node]
             endpoints[len(nodes)] = endpoint
             nodes.append(node)
             points.append(world[0])
         except ValueError as exc:
             issue = {'id': endpoint['id'], 'message': str(exc)}
+            candidates = []
             if resolver is not None and endpoint.get('surfaceId', 'ground') in (None, 'ground') and endpoint['id'] not in ('start', 'finish'):
                 candidates = resolver.review_candidates(endpoint, start_component)
                 if candidates:
                     issue['candidates'] = candidates
-            unresolved.append(issue)
+            # Which level a point on a bridge or underpass means stays the teacher's choice.
+            estimate = _estimated_arrival(graph, registration, endpoint, start_component, candidates) if estimates and surface == 'ground' else None
+            if estimate is None:
+                unresolved.append(issue)
+                continue
+            node, world, record = estimate
+            target = record.pop('targetLocal')
+            if endpoint['id'] in ('start', 'finish'):
+                moved.append({'id': endpoint['id'], 'offsetM': record['offsetM'], 'message': str(exc)})
+            else:
+                approaches.append({**record, 'controlId': endpoint['id'], 'reason': str(exc), 'choices': candidates,
+                                   'lnglat': frame.to_lnglat(world).tolist(), 'targetLnglat': frame.to_lnglat(target).tolist()})
+            if endpoint['id'] == 'start':
+                start_component = graph.components[node]
+            endpoints[len(nodes)] = {**endpoint, 'surfaceId': 'ground', 'approachPixel': record['pixel']}
+            nodes.append(node)
+            points.append(world)
     if resolver is not None:
         resolver.release()
     if unresolved:
         return {'unresolved': unresolved, 'approaches': approaches}
+    # A start or finish chosen by eye can sit in a pocket beside the network
+    # the course uses; it is moved like any other estimated arrival.
+    for index, endpoint in enumerate(endpoints if estimates else []):
+        if graph.components[nodes[index]] != graph.components[nodes[0]] and endpoint['surfaceId'] == 'ground':
+            estimate = _estimated_arrival(graph, registration, endpoint, graph.components[nodes[0]], [])
+            if estimate is not None:
+                nodes[index], points[index], record = estimate
+                endpoints[index] = {**endpoint, 'surfaceId': 'ground', 'approachPixel': record['pixel']}
+                target, reason = record.pop('targetLocal'), '该位置与课程其余部分不连通'
+                if endpoint['id'] in ('start', 'finish'):
+                    moved.append({'id': endpoint['id'], 'offsetM': record['offsetM'], 'message': reason})
+                else:
+                    approaches[:] = [a for a in approaches if a['controlId'] != endpoint['id']]
+                    approaches.append({**record, 'controlId': endpoint['id'], 'reason': reason, 'choices': [],
+                                       'lnglat': frame.to_lnglat(points[index]).tolist(), 'targetLnglat': frame.to_lnglat(target).tolist()})
     components = [int(graph.components[n]) for n in nodes]
     if len(set(components)) != 1:
         counts = np.bincount(graph.components)
@@ -540,7 +628,7 @@ def plan_matrix(graph, controls, start_pixel, finish_pixel, registration, metric
     return {'matrix': matrix, 'parents': parents, 'nodes': nodes, 'endpoints': endpoints,
             'world': np.asarray(points), 'connectors': connectors,
             'connectorWeights': connectors*np.asarray(factors), 'connectorOutWeights': outward,
-            'connectorInWeights': inward, 'unresolved': [], 'approaches': approaches}
+            'connectorInWeights': inward, 'unresolved': [], 'approaches': approaches, 'moved': moved}
 
 
 def expand_route(graph, bundle, order, frame=None):

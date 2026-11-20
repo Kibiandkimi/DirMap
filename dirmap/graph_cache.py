@@ -18,8 +18,8 @@ def directory():
     return path
 
 
-def key(state, terrain_path, step=4):
-    digest = hashlib.sha256(json.dumps({'schema': ROUTING_SCHEMA, 'source': state['sourceHash'],
+def key(state, terrain_path, step=4, sheet=False):
+    digest = hashlib.sha256(json.dumps({'schema': ROUTING_SCHEMA, **({'domain': 'printed-map-v1'} if sheet else {}), 'source': state['sourceHash'],
         'registration': state['registration'], 'edits': state['edits'], 'step': step,
         'surfaces': state.get('surfaces', []), 'portals': state.get('portals', [])}, sort_keys=True).encode())
     with Path(terrain_path).open('rb') as stream:

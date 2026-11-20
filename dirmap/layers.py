@@ -12,7 +12,7 @@ import numpy as np
 from scipy.sparse import block_diag, coo_matrix
 from scipy.spatial import cKDTree
 
-from .graph import RasterGraph, apply_edits, build_graph
+from .graph import RasterGraph, apply_edits, build_graph, domain_signature
 from .protocol import ROUTING_SCHEMA
 
 
@@ -200,7 +200,7 @@ def build(costs, registration, source_hash, edits, surfaces, portals, restricted
     weighted = coo_matrix((np.r_[base_weights.data, weights], (row, col)), shape=(count, count)).tocsr()
     distance = coo_matrix((np.r_[base_lengths.data, lengths], (row, col)), shape=(count, count)).tocsr()
     digest = hashlib.sha256(json.dumps({'source': source_hash, 'registration': registration.as_dict(), 'edits': edits,
-        'surfaces': surfaces, 'portals': portals, 'schema': ROUTING_SCHEMA}, sort_keys=True).encode()+costs.tobytes()+restricted.tobytes()
+        'surfaces': surfaces, 'portals': portals, 'schema': ROUTING_SCHEMA}, sort_keys=True).encode()+domain_signature(registration)+costs.tobytes()+restricted.tobytes()
         +(np.asarray(lower_level, bool).tobytes() if lower_level is not None else b'')).hexdigest()[:20]
     result = RasterGraph(weighted, distance, np.concatenate(pixels), np.concatenate(local), base.costs, digest, step, True)
     result.owner, result.closed_edits, result.cell_sizes = base.owner, base.closed_edits, np.concatenate(sizes)

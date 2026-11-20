@@ -571,10 +571,36 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
     return state
 
 
+def sheet_registration(state, semantics=None):
+    """The saved fit continued over the whole sheet, for placing and routing.
+
+    With the recognised layers the routable area is the printed map itself:
+    ground within a short walk of drawn features or of a matched landmark,
+    so the white page margin is not a shortcut around the map.
+    """
+    measured = Registration.from_dict(state['registration'])
+    reg = measured.for_sheet(state['width'], state['height'])
+    if semantics:
+        scale = float(np.sqrt(abs(np.linalg.det(measured.affine[:, :2]))))
+        drawn = np.zeros((state['height'], state['width']), np.uint8)
+        for kind in ('building', 'water', 'vegetation', 'olive', 'paved', 'point_ink'):
+            if semantics.get(kind) is not None:
+                drawn |= np.asarray(semantics[kind]) > 0
+        # Isolated specks (page numbers, a title) do not make a map.
+        drawn = cv2.morphologyEx(drawn, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        if len(measured.source) >= 3:
+            cv2.fillConvexPoly(drawn, np.rint(cv2.convexHull(measured.source.astype(np.float32))).astype(np.int32), 1)
+        small = cv2.resize(drawn, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA)
+        reach = max(2, int(round(30/max(scale, .02)/4)))
+        small = cv2.dilate(small, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*reach+1, 2*reach+1)))
+        reg.domain = cv2.resize(small, (state['width'], state['height']), interpolation=cv2.INTER_NEAREST)
+    return reg
+
+
 def project_controls(state):
     if not state.get('registration'):
         return
-    reg = Registration.from_dict(state['registration'])
+    reg = sheet_registration(state)
     if not state['controls']:
         return
     world, inside = reg.forward([c['pixel'] for c in state['controls']])
@@ -584,7 +610,7 @@ def project_controls(state):
         control['calibrated'] = bool(valid)
 
 
-def get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=True, travel_mode='walk'):
+def get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=True, travel_mode='walk', measured_only=False):
     # Same lock order as publication; keep terrain and state from the same
     # atomic processing commit while constructing a new cached graph.
     with store.LOCK, GRAPH_LOCK:
@@ -595,25 +621,27 @@ def get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=Tru
         current = store.get_state(state['assetId'])
         if current and current['version'] != state['version']:
             raise ValueError('地图已更新，请刷新后重试')
-        return _get_graph(state, use_elevation, elevation_snapshot, use_travel, travel_mode)
+        return _get_graph(state, use_elevation, elevation_snapshot, use_travel, travel_mode, measured_only)
 
 
-def _get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=True, travel_mode='walk'):
+def _get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=True, travel_mode='walk', measured_only=False):
     asset_id = state['assetId']
     frozen = elevation_snapshot if elevation_snapshot is not None else elevation_routing.snapshot(state, use_elevation, use_travel, travel_mode)
     if elevation_snapshot is not None and not elevation_routing.available(frozen):
         raise ValueError('这份路线所用的地形或速度快照已不可用，请重新生成路线')
     tag = frozen['revision'], frozen.get('gradeSchema'), (frozen.get('travel') or {}).get('revision'), (frozen.get('travel') or {}).get('mode')
     cached = GRAPH_CACHE.get(graph_key(asset_id))
-    if not cached or cached['version'] != state['version']:
+    if not cached or cached['version'] != state['version'] or cached['measuredOnly'] != measured_only:
         if not state.get('registration'):
             raise ValueError('请先完成地图配准')
         terrain_path = store.artifact_path(state, 'terrain.npz')
-        cache_key = graph_cache.key(state, terrain_path)
+        cache_key = graph_cache.key(state, terrain_path, sheet=not measured_only)
         with np.load(terrain_path) as artifact:
             costs = artifact['costs']
             semantics = {kind: artifact[kind] for kind in ('building', 'water', 'point_ink', 'vegetation', 'restricted', 'lower_level', 'olive', 'paved', 'open_ground', 'prohibited') if kind in artifact}
-        reg = Registration.from_dict(state['registration'])
+        # Courses published before the whole sheet became routable keep the
+        # graph they were issued with, limited to the matched landmarks.
+        reg = Registration.from_dict(state['registration']) if measured_only else sheet_registration(state, semantics)
         graph = graph_cache.read(cache_key)
         if graph is None:
             graph = layers.build(costs, reg, state['sourceHash'], state['edits'], state.get('surfaces', []),
@@ -624,7 +652,7 @@ def _get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=Tr
                 pass  # a full/unwritable scratch volume must not lose a valid route
         # At most one native-pixel graph cached: bounded memory for three maps.
         GRAPH_CACHE.clear()
-        cached = GRAPH_CACHE[graph_key(asset_id)] = {'version': state['version'], 'base': graph, 'registration': reg,
+        cached = GRAPH_CACHE[graph_key(asset_id)] = {'version': state['version'], 'measuredOnly': measured_only, 'base': graph, 'registration': reg,
                                                       'semantics': semantics, 'variants': {}}
     variants = cached['variants']
     if tag not in variants:
@@ -665,10 +693,12 @@ def navigate_course(release, request):
         if not state or state['version'] != release['version'] or not state['reviewed']:
             raise ValueError('课程已更新，请使用教师提供的新课程链接')
         # Courses published before shared heights keep their flat costs.
-        graph = get_graph(state, elevation_snapshot=published.get('elevationSnapshot') or elevation_routing.snapshot(state, False))
+        measured_only = published.get('registrationScope') != 'sheet'
+        graph = get_graph(state, elevation_snapshot=published.get('elevationSnapshot') or elevation_routing.snapshot(state, False),
+                          measured_only=measured_only)
         if graph.content_hash != published['graphHash']:
             raise ValueError('通行图已更新，请使用教师提供的新课程链接')
-        reg = Registration.from_dict(state['registration'])
+        reg = Registration.from_dict(state['registration']) if measured_only else sheet_registration(state)
         frame = Frame.of(state)
         world = frame.to_local([request['lnglat']])
         pixel = reg.inverse(world)[0]
@@ -791,12 +821,16 @@ def plan_course(request, progress=lambda p, m: None, operation_id=None, auto_tea
     graph = get_graph(state, use_elevation=request.get('useElevation', True),
                       use_travel=request.get('useLearnedSpeed', True), travel_mode=request.get('travelMode', 'walk'),
                       elevation_snapshot=(origin or {}).get('content', {}).get('elevationSnapshot'))
-    reg = Registration.from_dict(state['registration'])
+    reg = sheet_registration(state)
     progress(40, '计算必到点之间的合法最短路')
     frame = Frame.of(state)
+    # A first plan always yields a route: a target no rule can place goes to
+    # the nearest reachable ground and is listed for correction. Restoring a
+    # stored calculation must reproduce it instead.
     bundle = plan_matrix(graph, controls, request['startPixel'], request['finishPixel'], reg,
                          metric='distance' if request['objective'] == 'min_distance' else 'time',
-                         start_surface=request.get('startSurfaceId'), finish_surface=request.get('finishSurfaceId'), frame=frame)
+                         start_surface=request.get('startSurfaceId'), finish_surface=request.get('finishSurfaceId'), frame=frame,
+                         estimates=not (selection or continuing))
     plan_id = operation_id or uuid.uuid4().hex[:16]
     if bundle['unresolved']:
         if selection or continuing:
@@ -945,9 +979,9 @@ def plan_course(request, progress=lambda p, m: None, operation_id=None, auto_tea
     result['continuation'] = comparisons.reference(context)
     result.update(id=plan_id, assetId=state['assetId'], version=state['version'], graphHash=graph.content_hash,
                   baseGraphHash=graph.base_content_hash, elevationSnapshot=graph.elevation_snapshot,
-                  routingSchema=ROUTING_SCHEMA,
+                  routingSchema=ROUTING_SCHEMA, registrationScope='sheet',
                   request=request, draft=not state['reviewed'] or any(c['state'] != 'accepted' or not c.get('calibrated') for c in controls), createdAt=time.time(),
-                  approaches=bundle.get('approaches', []),
+                  approaches=bundle.get('approaches', []), movedEndpoints=bundle.get('moved', []),
                   graphStatistics={'nodes': len(graph.pixels), 'edges': graph.weights.nnz,
                                    'components': int(graph.component_count), 'gridStepPx': graph.step,
                                    'fineGridStepPx': 1 if graph.adaptive else graph.step})

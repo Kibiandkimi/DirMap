@@ -98,6 +98,8 @@ class Registration:
         self._inverse_grid = None
         self._inverse_domain = None
         self._forward_inverse = None
+        self._forward_bounds = None
+        self.outer = None
         self.folded = 0
         if len(self.source) >= 3:
             if len(self.source) != len(self.target) or not np.isfinite(self.source).all() or not np.isfinite(self.target).all():
@@ -138,12 +140,7 @@ class Registration:
         result = affine_points(self.affine, points)
         valid = np.zeros(len(points), dtype=bool)
         if self.tri is not None and not hasattr(self.tri, 'find_simplex'):
-            if self._forward_inverse is None:
-                reverse = copy.copy(self)
-                reverse.source, reverse.target = self.target, self.source
-                reverse._inverse_grid = None
-                self._forward_inverse = reverse
-            projected = self._forward_inverse.inverse(points)
+            projected = self._reversed().inverse(points, index_bounds=self._forward_bounds)
             valid = np.isfinite(projected).all(axis=1)
             result[valid] = projected[valid]
             if strict:
@@ -156,6 +153,8 @@ class Registration:
             bary = np.einsum('nij,nj->ni', transforms[:, :2], points[valid] - transforms[:, 2])
             weights = np.column_stack((bary, 1-bary.sum(axis=1)))
             result[valid] = np.einsum('ni,nij->nj', weights, self.target[self.tri.simplices[simplex[valid]]])
+        if self.outer is not None and not valid.all():
+            result[~valid], valid[~valid] = self.outer.forward(points[~valid], strict=False)
         if strict:
             result[~valid] = np.nan
         return result, valid
@@ -168,10 +167,35 @@ class Registration:
         crowded buckets. A window changes only the search index; queries
         outside it still use the full mesh, and no triangles are refitted.
         """
+        return self._locate(points, index_bounds)[0]
+
+    def pieces(self, points):
+        """The affine piece holding each pixel; -1 where the mapping is undefined."""
+        points = np.asarray(points, dtype=float).reshape(-1, 2)
+        found = self.tri.find_simplex(points) if self.tri is not None else np.full(len(points), -1)
+        if self.outer is not None and (found < 0).any():
+            # Ring triangles follow the measured ones in the outer mesh, so
+            # their indexes never collide with a measured piece.
+            reverse = self.outer._reversed()
+            found[found < 0] = reverse._locate(points[found < 0], self.outer._forward_bounds)[1]
+        return found
+
+    def _reversed(self):
+        if self._forward_inverse is None:
+            reverse = copy.copy(self)
+            reverse.source, reverse.target = self.target, self.source
+            reverse._inverse_grid = None
+            self._forward_inverse = reverse
+        return self._forward_inverse
+
+    def _locate(self, points, index_bounds=None):
         points = np.asarray(points, dtype=float).reshape(-1, 2)
         result = np.full_like(points, np.nan)
+        piece = np.full(len(points), -1)
+        if self.outer is not None:
+            return self.outer._locate(points, index_bounds)
         if self.tri is None:
-            return result
+            return result, piece
         domain = None
         if index_bounds is not None:
             bounds = np.asarray(index_bounds, dtype=float)
@@ -216,15 +240,38 @@ class Registration:
                 weights = np.column_stack((weights01, 1-weights01.sum(axis=1)))
                 keep = np.all(weights >= -1e-7, axis=1)
                 result[indexes[keep]] = weights[keep] @ self.source[self.tri.simplices[triangle]]
+                piece[indexes[keep]] = triangle
         if domain is not None:
             outside = finite & np.any((points < lower) | (points > lower+span), axis=1)
             if outside.any():
                 cached = self._inverse_grid, self._inverse_domain
                 try:
-                    result[outside] = self.inverse(points[outside])
+                    result[outside], piece[outside] = self._locate(points[outside])
                 finally:
                     self._inverse_grid, self._inverse_domain = cached
-        return result
+        return result, piece
+
+    def for_sheet(self, width, height):
+        """The measured mesh, continued over the whole paper for use.
+
+        A course target printed outside the matched landmarks still has to be
+        placed and routed to as soon as the sheet is recognised. Inside the
+        measured hull nothing changes; outside, the boundary correction fades
+        into the global fit exactly as the displayed overlay does. Saved
+        registration, accuracy checks and contour heights keep to the
+        measured mesh: `as_dict` and `measured` are the unextended fit.
+        """
+        sheet = copy.copy(self)
+        sheet._inverse_grid = sheet._forward_inverse = None
+        sheet.measured = self
+        if self.tri is None:
+            # Beyond the corners, so that no edge pixel is left to rounding.
+            corners = np.array([[-1., -1.], [2., -1.], [2., 2.], [-1., 2.]])*[width, height]
+            sheet.outer = Registration(self.affine, corners, affine_points(self.affine, corners), regularization=0)
+            return sheet
+        sheet.outer = self.for_display(width, height)
+        sheet.outer._forward_bounds = np.array([[0., 0.], [width-1., height-1.]])
+        return sheet
 
     def for_display(self, width, height):
         """Continue the measured mesh to the whole paper, for display only.

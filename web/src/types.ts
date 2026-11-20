@@ -70,6 +70,7 @@ export interface Plan {
   assetId?: string; routingSchema?: string; request?: PlanRequest;
   unresolved?: { id: string; message: string; candidates?: ApproachChoice[] }[];
   approaches?: Approach[];
+  movedEndpoints?: { id: string; offsetM: number; message: string }[];
   coverage?: { mode: string; mandatoryControlIds: string[]; mandatoryOrder: boolean; sharedControlIds: string[]; synchronization?: string; rendezvousControlIds?: string[] };
   rendezvous?: { controlId: string; allArrivedSec: number; departureSec: number }[];
   proof?: { algorithm: string; globalOptimalityProven: boolean; scope: string; elapsedSec: number; objectiveValue: number[] };
@@ -118,6 +119,8 @@ export interface Approach {
   controlId: string; targetPixel: Pixel; pixel: Pixel; method: string;
   automatic: boolean; offsetM: number; lnglat: Pixel; targetLnglat: Pixel;
   surfaceId?: string;
+  // No rule could place this arrival: it is the nearest reachable ground.
+  estimated?: boolean; reason?: string; choices?: ApproachChoice[];
 }
 export interface ApproachChoice { pixel: Pixel; offsetM: number; bearingDeg: number; direction: string; surfaceId: string }
 export interface Site {
