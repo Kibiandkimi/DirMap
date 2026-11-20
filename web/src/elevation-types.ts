@@ -1,7 +1,8 @@
 export interface HeightTrack {
   id: string; kind?: 'contours'; heightReference?: 'reference' | 'relative' | 'shape'; contourCount?: number; name: string; fileName: string; ownerId: string; ownerName: string; enabled: boolean;
   pointCount: number; minHeightM: number; maxHeightM: number; createdAt: number; recordedAt?: number | null;
-  activity?: 'auto' | 'foot' | 'walk' | 'run' | 'bicycle' | 'exclude';
+  activity?: 'auto' | 'foot' | 'walk' | 'run' | 'bicycle' | 'exclude'; activitySource?: 'name' | 'manual';
+  suggestedActivity?: 'foot' | 'walk' | 'run' | 'bicycle' | null; duplicateOf?: string | null;
   speedLearning?: { inferredActivity: 'foot' | 'walk' | 'run' | 'bicycle' | 'unknown' | 'excluded'; confidence: number;
     observations: number; movingSec: number; stoppedSec: number; medianSpeedMps: number | null; reason: string } | null;
 }

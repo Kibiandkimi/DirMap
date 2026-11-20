@@ -206,9 +206,9 @@ def shared_tracks(bounds):
     west, south, east, north = bounds
     tracks = []
     with store.LOCK:
-        for record in elevation.catalogue()['tracks']:
+        for record in elevation.contributing(elevation.catalogue()['tracks']):
             low_lng, low_lat, high_lng, high_lat = record['bbox']
-            if not record['enabled'] or high_lng < west or low_lng > east or high_lat < south or low_lat > north:
+            if high_lng < west or low_lng > east or high_lat < south or low_lat > north:
                 continue
             with np.load(elevation.root()/'tracks'/(record['id']+'.npz'), allow_pickle=False) as data:
                 tracks.append({'id': record['id'], 'points': data['points'],

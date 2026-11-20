@@ -181,3 +181,82 @@ def test_gpx_tcx_and_per_point_kml_exports_of_one_walk_are_the_same_observations
         elevation.parse_track(b'<!DOCTYPE gpx [<!ENTITY x "y">]><gpx>&x;</gpx>', 'bad.gpx')
     with pytest.raises(ValueError, match='KML、GPX 或 TCX'):
         elevation.parse_track(gpx, 'walk.fit')
+
+
+def test_an_export_that_names_its_activity_is_labelled_until_the_contributor_decides(tmp_path, monkeypatch):
+    named = elevation.named_activity
+    assert [named(n) for n in ('20261104Outdoor walk(2).gpx', '20261031Mountain hike.gpx', '健走 11-04.kml', 'MorningWalk.gpx')] == ['walk']*4
+    assert [named(n) for n in ('20261010Outdoor run.gpx', 'Jogging.tcx', '晨跑.gpx')] == ['run']*3
+    assert [named(n) for n in ('20261105Outdoor cycle(1).gpx', 'Bike_ride.gpx', '骑行记录.kml', 'Cycling')] == ['bicycle']*4
+    assert named('walk-run.gpx') == 'foot' and named('跑走交替 1') == 'foot'
+    # Words inside other words, mixed signals and plain timestamps say nothing.
+    assert [named(n) for n in ('20261102_231309.kml', 'boardwalk.gpx', 'runway.gpx', 'bride.gpx', 'bike-and-hike.gpx', None)] == [None]*6
+    assert named('track.gpx', '2026-10-09 18:26:42') is None and named(None, 'export.gpx', '傍晚骑行') == 'bicycle'
+    monkeypatch.setattr(store, 'DATA', tmp_path)
+    owner = {'id': 'owner', 'username': 'Owner'}
+    points = plane()[:20]
+    def gpx(kind='', shift=0):
+        return ('<gpx><trk>'+kind+'<trkseg>'+''.join(f'<trkpt lat="{y}" lon="{x+shift}"><ele>{z}</ele></trkpt>' for x, y, z in points)
+                +'</trkseg></trk></gpx>').encode()
+    assert elevation.parse_track(gpx(), '20261104Outdoor walk(2).gpx')[0]['activity'] == 'walk'
+    assert elevation.parse_track(gpx('<name>Lunch Ride</name>'), 'activity_1.gpx')[0]['activity'] == 'bicycle'
+    # The format's own type field outranks a file name.
+    typed, _ = elevation.parse_track(gpx('<type>running</type>'), 'walk.gpx')
+    assert typed['activity'] == 'run' and typed['activitySource'] == 'name'
+    tcx = ('<TrainingCenterDatabase><Activities><Activity Sport="Biking"><Lap><Track>'+''.join(
+        f'<Trackpoint><Position><LatitudeDegrees>{y}</LatitudeDegrees><LongitudeDegrees>{x}</LongitudeDegrees></Position>'
+        f'<AltitudeMeters>{z}</AltitudeMeters></Trackpoint>' for x, y, z in points)+'</Track></Lap></Activity></Activities></TrainingCenterDatabase>').encode()
+    assert elevation.parse_track(tcx, 'export.tcx')[0]['activity'] == 'bicycle'
+    plain, _ = elevation.parse_track(gpx(), '20261102_231309.gpx')
+    assert plain['activity'] == 'auto' and 'activitySource' not in plain
+    receipt = elevation.add_tracks([('Outdoor cycle.gpx', gpx())], owner)
+    identifier = receipt['added'][0]
+    assert elevation.catalogue()['tracks'][0]['activity'] == 'bicycle'
+    # The contributor's own choice, including "decide automatically", is final:
+    # neither the same file again nor the list's suggestion brings the name back.
+    chosen = elevation.change_track(identifier, owner, receipt['version'], activity='auto')
+    again = elevation.add_tracks([('Outdoor cycle.gpx', gpx())], owner)
+    assert again['added'] == [] and again['version'] == chosen['version']
+    record = elevation.public_status()['tracks'][0]
+    assert record['activity'] == 'auto' and record['activitySource'] == 'manual' and record['suggestedActivity'] is None
+    # A recording imported before names were read is offered a label, not given one.
+    source = elevation.catalogue()
+    source['tracks'][0].pop('activitySource'); source['tracks'][0]['fileName'] = '20261028Outdoor walk(3).gpx'
+    store.atomic_json(elevation.root()/'tracks.json', source)
+    assert elevation.public_status()['tracks'][0]['suggestedActivity'] == 'walk'
+    assert elevation.catalogue()['tracks'][0]['activity'] == 'auto'
+
+
+def test_a_region_follows_the_name_of_its_place_without_touching_the_pinned_model(tmp_path, monkeypatch):
+    from dirmap import sites
+    monkeypatch.setattr(store, 'DATA', tmp_path)
+    owner = {'id': 'owner', 'username': 'Owner'}
+    away = plane(); away[:, :2] += [.056, .066]  # outside every built-in place
+    with store.using('a'*16):
+        first = elevation.add_tracks([('one.kml', kml(away))], owner)
+        built = elevation.rebuild(first['version'])
+    region = built['regions'][0]
+    assert region['name'] == '地形区域 1' and built['travelModels'][0]['name'] == '地形区域 1'
+    stored = (elevation.root()/'models.json').read_bytes()
+    assert elevation.public_status()['regions'] == built['regions'] and (elevation.root()/'models.json').read_bytes() == stored
+    lng, lat = region['frame']['origin']
+    # Another account adds the place afterwards, in its own workbench.
+    with store.using('b'*16):
+        site = sites.add('丽湖校区', [lng-.004, lat-.004, lng+.004, lat+.004])
+        named = elevation.public_status()
+    assert named['regions'][0]['name'] == '丽湖校区' and named['travelModels'][0]['name'] == '丽湖校区' and not named['needsRebuild']
+    assert {k: v for k, v in named['regions'][0].items() if k != 'name'} == {k: v for k, v in region.items() if k != 'name'}
+    assert elevation.models()['regions'][0]['name'] == '丽湖校区'
+    with store.using('b'*16):
+        sites.update(site['id'], name='深大丽湖校区')
+    shifted = away.copy(); shifted[:, 2] += 3
+    second = elevation.add_tracks([('two.kml', kml(shifted))], owner)
+    latest = elevation.rebuild(second['version'])
+    assert latest['regions'][0]['name'] == '深大丽湖校区' and latest['regions'][0]['id'] == region['id']
+    assert (elevation.root()/region['artifact']).exists()
+    with store.using('b'*16):
+        sites.remove(site['id'])
+    assert elevation.public_status()['regions'][0]['name'] == '地形区域 1'
+    campus = elevation.add_tracks([('campus.kml', kml(plane()))], owner)
+    names = [r['name'] for r in elevation.rebuild(campus['version'])['regions']]
+    assert sorted(names) == sorted(['深圳大学粤海校区', '地形区域 1'])

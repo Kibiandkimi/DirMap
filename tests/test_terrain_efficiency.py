@@ -103,3 +103,76 @@ def test_duplicate_map_sources_keep_one_constraint_until_the_last_source_is_remo
     contours.remove_automatic_source('copied-sheet')
     assert elevation.catalogue()['tracks'] == []
     assert not (elevation.root()/'tracks'/(first+'.npz')).exists()
+
+
+def test_the_same_sheet_in_another_workbench_joins_the_contours_already_in_use(client):
+    first_owner = register(client, 'sheet-first', True)
+    second_owner = {'id': 'second', 'username': 'Second'}
+    state = add_curves(store.get_state('szu-1'))
+    first = contours.sync_automatic(state, first_owner)['added'][0]
+    # The other account's copy is registered a pixel differently.
+    other = copy.deepcopy(state); other['contours'][0]['pixels'][1][1] += 1
+    with store.using('b'*16):
+        repeat = contours.sync_automatic(other, second_owner)
+        assert repeat['added'] == [] and repeat['duplicates'] == [{'id': first, 'fileName': 'map-contours', 'ownerName': 'sheet-first'}]
+        assert other['automaticContours']['trackId'] == first and other['automaticContours']['sharedFrom'] == 'sheet-first'
+        assert contours.report(other)['automatic']['enabled']
+        assert contours.sync_automatic(other, second_owner)['added'] == []
+    record, = elevation.catalogue()['tracks']
+    assert record['ownerId'] == first_owner['id'] and record['sourceKeys'] == [':szu-1', 'b'*16+':szu-1']
+    # Registering the first sheet anew still replaces its own lines; the newest
+    # registration is the one in use, and the other sheet finds it again.
+    state['contours'][1]['pixels'][1][1] += 1
+    renewed = contours.sync_automatic(state, first_owner)['added'][0]
+    assert elevation.superseded(elevation.catalogue()['tracks']) == {first: renewed}
+    with store.using('b'*16):
+        assert contours.report(other)['automatic']['trackId'] == first
+        assert contours.sync_automatic(other, second_owner)['added'] == []
+        assert other['automaticContours']['trackId'] == renewed
+    assert [t['id'] for t in elevation.catalogue()['tracks']] == [renewed]
+    # Each workbench removing its map releases only its own reference.
+    contours.remove_automatic_source('szu-1')
+    assert elevation.catalogue()['tracks'][0]['sourceKeys'] == ['b'*16+':szu-1']
+    # Once its owner switches the shared lines off, another sheet may contribute its own.
+    elevation.change_track(renewed, first_owner, elevation.catalogue()['version'], enabled=False)
+    third = {**copy.deepcopy(other), 'assetId': 'third-sheet'}
+    with store.using('c'*16):
+        own = contours.sync_automatic(third, second_owner)
+    assert len(own['added']) == 1 and 'sharedFrom' not in third['automaticContours']
+
+
+def test_stored_duplicate_sheets_are_kept_but_only_the_latest_registration_shapes_the_terrain(client):
+    first_owner = register(client, 'duplicate-first', True)
+    contribute(client)
+    state = add_curves(store.get_state('szu-1'))
+    older = contours.sync_automatic(state, first_owner)['added'][0]
+    # As stored before sheets were matched: another account's copy of the image is its own record.
+    with np.load(elevation.root()/'tracks'/(older+'.npz'), allow_pickle=False) as data:
+        arrays = {key: data[key].copy() for key in data.files}
+    arrays['points'][:, 0] += 1e-6
+    record = next(t for t in elevation.catalogue()['tracks'] if t['id'] == older)
+    second_owner = {'id': 'second', 'username': 'Second'}
+    copy_of = {**record, 'id': 'f'*64, 'geometryId': 'f'*64, 'sourceKeys': ['b'*16+':upload-1'], 'sourceKey': 'b'*16+':upload-1'}
+    newer = elevation.store_tracks([(copy_of, arrays)], second_owner)['added'][0]
+    assert elevation.superseded(elevation.catalogue()['tracks']) == {older: newer}
+    built = elevation.rebuild(elevation.catalogue()['version'])
+    used = {identifier for region in built['regions'] for identifier in region['trackIds']}
+    assert newer in used and older not in used and not built['needsRebuild']
+    listed = {t['id']: t for t in built['tracks']}
+    assert listed[older]['duplicateOf'] == newer and listed[older]['enabled'] and listed[newer]['duplicateOf'] is None
+    assert built['pointCount'] == sum(t['pointCount'] for t in built['tracks'] if t['id'] != older)
+    assert len(elevation.catalogue()['tracks']) == 3 and (elevation.root()/'tracks'/(older+'.npz')).exists()
+    # Without the newer copy the earlier one takes over at the next merge.
+    removed = elevation.change_track(newer, second_owner, built['version'], delete=True)
+    after = elevation.rebuild(removed['version'])
+    assert older in after['regions'][0]['trackIds'] and all(t['duplicateOf'] is None for t in after['tracks'])
+    # Models built while both copies counted ask for one merge, with no new contribution.
+    restored = elevation.store_tracks([(copy_of, arrays)], second_owner)
+    models = elevation.models(); models['sourceVersion'] = restored['version']
+    models['regions'][0]['trackIds'] = [*models['regions'][0]['trackIds'], newer]
+    store.atomic_json(elevation.root()/'models.json', models)
+    assert elevation.public_status()['needsRebuild']
+    job = client.post('/api/elevation/rebuild').json()['job']
+    assert wait_job(client, job['id'])['state'] == 'succeeded'
+    final = elevation.public_status()
+    assert not final['needsRebuild'] and older not in final['regions'][0]['trackIds'] and newer in final['regions'][0]['trackIds']

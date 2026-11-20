@@ -114,10 +114,15 @@ def geographic_curve(curve, state, reg=None):
 
 
 def report(state):
-    from . import elevation, service
+    from . import elevation, service, store
     curves = []
     automatic = state.get('automaticContours')
     record = next((t for t in elevation.catalogue()['tracks'] if automatic and t['id'] == automatic.get('trackId')), None)
+    if automatic and record is None:
+        # Another sheet of the same image has since replaced the shared lines.
+        key = f'{store.current_workspace()}:{state["assetId"]}'
+        record = next((t for t in elevation.catalogue()['tracks'] if t.get('automatic') and key in t.get('sourceKeys', [])), None)
+        automatic = {**automatic, 'trackId': record['id']} if record else automatic
     applied = set((record or {}).get('contourIds', [])) if (record or {}).get('enabled') else set()
     reg = Registration.from_dict(state['registration']) if state.get('registration') else None
     sampler = elevation.Sampler(elevation.relevant(state)) if state.get('registration') else None
@@ -170,7 +175,7 @@ def sync_automatic(state, owner):
             points.extend(np.column_stack((piece, np.zeros(len(piece)))).tolist())
     source_key = f'{store.current_workspace()}:{state["assetId"]}'
     with store.LOCK:
-        receipt, identifier = {'version': elevation.catalogue()['version'], 'added': [], 'duplicates': []}, None
+        receipt, identifier, reused = {'version': elevation.catalogue()['version'], 'added': [], 'duplicates': []}, None, None
         if points:
             summary, arrays = elevation.track_record(np.asarray(points), breaks, np.full(len(points), np.nan),
                 state['name']+' · 自动等高线', 'map-contours', state['sourceHash'], ['equal-height'])
@@ -178,7 +183,22 @@ def sync_automatic(state, owner):
                            kind='contours', heightReference='shape', contourCount=len(used),
                            automatic=True, sourceKey=source_key, sourceKeys=[source_key], contourIds=used)
             identifier = summary['id']
-            receipt = elevation.store_tracks([(summary, arrays)], owner)
+            # The same printed sheet, uploaded again or by another account,
+            # is registered a little differently but shows the same lines.
+            # It joins the contribution already in use instead of adding
+            # weight. One its owner switched off leaves this sheet free to
+            # contribute, and the sheet whose registration drew the lines
+            # (sourceKey) still replaces them when it is registered anew.
+            tracks = elevation.catalogue()['tracks']
+            unused = elevation.superseded(tracks)
+            reused = next((t for t in tracks if t.get('automatic') and t['enabled'] and t['id'] not in unused
+                           and t['sourceSha256'] == state['sourceHash'] and t.get('sourceKey') != source_key
+                           and t.get('sourceKey') in t.get('sourceKeys', [t.get('sourceKey')])), None)
+            if reused is None or any(t['id'] == identifier for t in tracks):
+                reused, receipt = None, elevation.store_tracks([(summary, arrays)], owner)
+            else:
+                identifier = reused['id']
+                receipt['duplicates'] = [{'id': identifier, 'fileName': summary['fileName'], 'ownerName': reused['ownerName']}]
         source = elevation.catalogue()
         changed, obsolete = False, []
         for record in source['tracks']:
@@ -199,7 +219,8 @@ def sync_automatic(state, owner):
             receipt['version'] = source['version']
         state['automaticContours'] = {'schema': AUTO_SCHEMA, 'trackId': identifier, 'used': len(used),
             'pending': max(0, len(state.get('contours', []))-len(used)-len(marked)),
-            'registrationStamp': service.registration_stamp(state)}
+            'registrationStamp': service.registration_stamp(state),
+            **({'sharedFrom': reused['ownerName']} if reused else {})}
     return receipt
 
 
