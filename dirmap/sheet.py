@@ -124,6 +124,50 @@ def _split_joined_panels(candidates, separator, purple, image):
     return result
 
 
+def _restore_cut_edges(photos, separator, purple):
+    """Give back the pale margin of a card that was mistaken for its gutter.
+
+    Sky, a white wall or a road marking at the rim of a photograph looks like
+    paper, so the card comes out short and its printed number can be cut off.
+    The album's own card size bounds the repair. A course-coloured frame rule
+    is direct evidence of the edge; without one, an edge shared with other
+    cards of the same row or column is used. Otherwise the box is left alone.
+    """
+    for photo in photos:
+        box = photo['box']
+        for axis in (0, 1):
+            across = 1-axis
+            extent = box[across+2]-box[across]
+            peers = [p['box'] for p in photos if p is not photo
+                     and .8 < (p['box'][across+2]-p['box'][across])/extent < 1.25]
+            if len(peers) < 3:
+                continue
+            typical = float(np.median([p[axis+2]-p[axis] for p in peers]))
+            slack = typical*.04
+            for side in (axis, axis+2):
+                reach = typical-(box[axis+2]-box[axis])
+                if not slack < reach < typical*.3:
+                    break
+                sign = -1 if side == axis else 1
+                limit = separator.shape[across]
+                found = None
+                for offset in range(1, int(reach+slack)+1):
+                    position = box[side]+sign*offset-(side != axis)
+                    if not 0 <= position < limit:
+                        break
+                    line = purple[position, box[0]:box[2]] if axis else purple[box[1]:box[3], position]
+                    if line.mean() >= .8:
+                        found = box[side]+sign*(offset-1)
+                        break
+                if found is None:
+                    aligned = [p[side] for p in peers if slack < sign*(p[side]-box[side]) <= reach+slack
+                               and abs(p[axis+2]-p[axis]-typical) < slack]
+                    found = min(aligned, key=lambda value: abs(value-box[side])) if aligned else None
+                if found is not None:
+                    box[side] = int(found)
+    return photos
+
+
 def photo_regions(image):
     height, width = image.shape[:2]
     scale = min(1., 1920/max(width, height))
@@ -185,6 +229,7 @@ def photo_regions(image):
     photos = _adjacent_panels(candidates)
     if not photos:
         photos = _adjacent_panels(_split_joined_panels(candidates, separator, purple, small))
+    photos = _restore_cut_edges(photos, separator, purple)
     # Low-texture signs and adjoining cards may have no closed nonwhite
     # component. Recover cells only in an observed repeated panel layout,
     # with straight gutters on all sides and photographic content inside.
@@ -361,7 +406,9 @@ def numbered_panels(image, photos, controls):
     typography = text_parts[labels]
     glyphs = [s[:4] for s in stats[1:] if typical*.8 <= s[3] <= typical*1.22 and .1 < s[2]/s[3] < 1.1 and s[4] > s[3]*s[3]*.07]
     groups, used = [], set()
-    for i, (x, y, w, h) in sorted(enumerate(glyphs), key=lambda item: (item[1][1], item[1][0])):
+    # Seed each number with its leftmost digit. Reading top-first starts at
+    # the second digit whenever it sits a pixel higher, and the number is lost.
+    for i, (x, y, w, h) in sorted(enumerate(glyphs), key=lambda item: (item[1][0], item[1][1])):
         if i in used:
             continue
         row = [(x, y, w, h)]; used.add(i); end = x+w
@@ -532,6 +579,22 @@ def label_photos(image, photos, controls=()):
             confidence.append(scores[0][0]); digits.append(scores[0][1])
         if len(digits) == len(glyphs) and digits[0] != '0':
             photo.update(label=''.join(digits), labelSource='sheet_glyphs', labelConfidence=round(min(confidence), 3))
+
+
+def label_last_photo(photos, controls):
+    """Give the one unnumbered card the one course number that has no card.
+
+    A sheet prints a card per control, so a single leftover on each side is
+    not a guess about reading order. A partly cut number ("4" for "40")
+    counts as unread. Low confidence marks it for the teacher's review.
+    """
+    known = [c['label'] for c in controls if c.get('role', 'control') == 'control' and c.get('state') != 'rejected']
+    if len(known) < 3 or len(set(known)) != len(known) or not all(isinstance(s, str) and s.isdigit() for s in known):
+        return
+    unread = [p for p in photos if p.get('label') not in known and p.get('labelSource') != 'manual']
+    spare = set(known)-{p.get('label') for p in photos}
+    if len(unread) == 1 and len(spare) == 1 and len(photos) == len(known):
+        unread[0].update(label=spare.pop(), labelSource='elimination', labelConfidence=.5)
 
 
 def _glyphs(ink):
