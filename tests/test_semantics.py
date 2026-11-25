@@ -170,6 +170,42 @@ def test_real_sheet_36_is_not_blocked_by_a_blue_north_guide():
     assert result['costs'][629, 293] == 0
 
 
+GREY_ROOF, OLIVE_FILL, DARK_GREEN = (145, 145, 145), (25, 180, 164), (60, 130, 50)
+
+
+def sheet_with_guide(*fills):
+    """White sheet whose (top, bottom, left, right, colour) fills lie under a cyan north guide at x = 299..301."""
+    image = np.full((1000, 1000, 3), 250, np.uint8)
+    for top, bottom, left, right, colour in fills:
+        image[top:bottom, left:right] = colour
+    image[:, 299:302] = (230, 190, 90)
+    return image
+
+
+def test_removed_north_guide_leaves_no_passage_through_a_roof_or_a_forbidden_fill():
+    result = analyze(sheet_with_guide((100, 250, 200, 400, GREY_ROOF), (300, 450, 200, 400, OLIVE_FILL),
+                                      (500, 650, 200, 400, DARK_GREEN),
+                                      (700, 850, 200, 299, GREY_ROOF), (700, 850, 302, 400, OLIVE_FILL)))
+    blocked, semantics = result['blocked'][:, 299:302] > 0, result['semantics']
+    for rows, kind in ((slice(100, 250), 'building'), (slice(300, 450), 'olive'), (slice(500, 650), 'vegetation')):
+        assert blocked[rows].all() and semantics[kind][rows, 299:302].all()
+    # A roof on one side and olive on the other close it too, as the forbidden fill.
+    assert blocked[700:850].all() and semantics['olive'][700:850, 299:302].all()
+    assert not semantics['building'][700:850, 299:302].any()
+    # Away from the fills the same guide is neither water nor an obstacle.
+    assert not np.delete(blocked, np.r_[100:250, 300:450, 500:650, 700:850], 0).any()
+    assert not semantics['water'][:, 299:302].any()
+
+
+def test_removed_north_guide_stays_open_wherever_open_ground_lies_beside_it():
+    result = analyze(sheet_with_guide((100, 250, 150, 299, GREY_ROOF),  # the guide follows the roof's outer edge
+                                      (400, 550, 240, 296, GREY_ROOF), (400, 550, 305, 360, GREY_ROOF)))  # 9 px lane
+    blocked = result['blocked'] > 0
+    assert not blocked[:, 299:302].any()
+    assert not blocked[400:550, 296:305].any()
+    assert blocked[100:250, 298].all() and blocked[400:550, 295].all() and blocked[400:550, 305].all()
+
+
 def frame(width, height):
     source = [[0, 0], [width-1, 0], [width-1, height-1], [0, height-1]]
     matrix = [[1, 0, 0], [0, -1, height-1]]

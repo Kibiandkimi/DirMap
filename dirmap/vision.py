@@ -212,14 +212,43 @@ def erase_guide(guides, mask, line, native):
     guides[np.nonzero(stroke)[0], columns[stroke]] = 255
 
 
+def native_stroke(shape):
+    """Width in pixels from which blue is a water body rather than a line."""
+    return max(5, int(round(np.sqrt(shape[0]*shape[1])/420)) | 1)
+
+
 def water_obstacles(mask):
     """Keep water bodies and narrow streams, removing evidenced north guides."""
-    height, width = mask.shape
-    native = max(5, int(round(np.sqrt(height*width)/420)) | 1)
+    native = native_stroke(mask.shape)
     bodies = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((native, native), np.uint8))
     guides = north_guides(mask, native)
     # Wide blue bodies survive even where a magnetic-north line crosses them.
     return cv2.bitwise_or(bodies, cv2.bitwise_and(mask, cv2.bitwise_not(guides)))
+
+
+def close_guide_slits(water, kept, fills):
+    """Give a removed north guide back to the filled obstacle it was printed across.
+
+    The stroke is blue, not grey or olive, so once it is no longer water it
+    is free ground: a slit a few pixels wide straight through a roof or a
+    forbidden area, which a route may follow. Guides run within 7 degrees of
+    vertical, so a stroke pixel belongs to a fill that lies on both sides of
+    it along its row, less than the native stroke width apart. Between two
+    different fills it joins the one listed later. A stroke with open ground
+    on either side stays open, and nothing outside the stroke changes.
+    """
+    stroke = cv2.bitwise_and(water, cv2.bitwise_not(kept))
+    if not stroke.any():
+        return
+    stroke = cv2.dilate(stroke, np.ones((3, 3), np.uint8))  # anti-aliased fringe
+    for taken in (kept, *fills):
+        stroke &= ~taken  # only open pixels can join a fill
+    span, solid = np.ones((1, native_stroke(water.shape)), np.uint8), np.zeros_like(water)
+    for fill in fills:
+        solid |= fill
+        fill |= cv2.morphologyEx(solid, cv2.MORPH_CLOSE, span) & stroke
+        solid |= fill
+        stroke &= ~fill
 
 
 def paved_boundaries(image, masks, controls):
@@ -687,6 +716,11 @@ def analyze(image, labeler=None):
     paved_boundary_pixels = int(np.count_nonzero(boundaries))
     del terrain_h, terrain_s, terrain_v, dark_ink, boundaries
     water_regions = water_obstacles(terrain_masks['water'])
+    # Before anything reads these masks: a guide removed from the water must
+    # not leave a passage through the roof or forbidden fill it crossed. The
+    # forbidden fill comes last, so it takes a stroke between two different ones.
+    close_guide_slits(terrain_masks['water'], water_regions,
+                      (buildings, terrain_masks['dark_green'], terrain_masks['olive']))
     point_symbols, point_count = recover_point_ink(recovered,
         {**terrain_masks, 'building': buildings, 'water': water_regions}, controls)
     point_protection = (terrain_masks['olive'] | terrain_masks['dark_green']) & point_symbols
