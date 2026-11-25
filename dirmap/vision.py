@@ -86,6 +86,7 @@ def north_guides(mask, native):
             candidates[same] = candidate
     candidates.sort()
     accepted = {i for i, c in enumerate(candidates) if c[3]-c[2] >= height*.85}
+    family = set()
     for i in range(len(candidates)-2):
         a, b, c = candidates[i:i+3]
         first, second = b[0]-a[0], c[0]-b[0]
@@ -99,10 +100,116 @@ def north_guides(mask, native):
                 and max(v[1] for v in (a, b, c))-min(v[1] for v in (a, b, c)) < .01
                 and overlap > height*.12):
             accepted.update((i, i+1, i+2))
+            family.update((i, i+1, i+2))
     for i in accepted:
         x1, y1, x2, y2 = candidates[i][4]
         cv2.line(guides, (x1, y1), (x2, y2), 255, native)
+    if family:
+        # Hough reports only strokes longer than a quarter of the page, and
+        # only the part it followed. A guide cut short by buildings or by the
+        # edge of a map inset stayed a wall of "water" and fenced off whole
+        # strips of the map. A proven family is a lattice: follow every line
+        # of it across the page on the thin blue actually printed there.
+        lines = [locate_guide(mask, *candidates[i][:2], native) or candidates[i][:2] for i in sorted(family)]
+        middles, slope = np.array([line[0] for line in lines]), float(np.median([line[1] for line in lines]))
+        step, lean = np.diff(middles).min(), abs(slope)*height/2
+        # The base step is held to the minimum a regular triple needs: the
+        # neighbouring ends of two triples can lie closer than either spacing
+        # and would otherwise define a lattice fine enough to meet any stream.
+        if step >= max(native*8, width*.02):
+            index = np.rint((middles-middles[0])/step)
+            spacing, origin = np.polyfit(index, middles, 1)
+            # Lines that do not share one lattice are not one family; whole base
+            # steps only, so a waterway halfway between two guides is untouched.
+            if np.abs(origin+index*spacing-middles).max() < native:
+                for middle in np.arange(origin-spacing*np.floor((origin+lean)/spacing), width+lean, spacing):
+                    # Where Hough saw no line the lattice only predicts one.
+                    known = int(np.abs(middles-middle).argmin())
+                    erase_guide(guides, mask, lines[known] if abs(middles[known]-middle) < native
+                                else locate_guide(mask, middle, slope, native, True), native)
     return guides
+
+
+def guide_band(mask, middle, slope, reach):
+    """Blue pixels within `reach` columns of a near-vertical line, row by row."""
+    height, width = mask.shape
+    rows = np.arange(height)[:, None]
+    columns = np.rint(middle+(rows-height/2)*slope).astype(int)+np.arange(-reach, reach+1)
+    return columns, (mask[rows, columns.clip(0, width-1)] > 0) & (columns >= 0) & (columns < width)
+
+
+def locate_guide(mask, middle, slope, native, predicted=False):
+    """Refit a guide on the thin stroke printed along it.
+
+    Hough angles come in quarter-degree steps, so a line it reported can be
+    several pixels off at the page ends and is refitted freely. A lattice
+    position Hough did not report is only a prediction: there a stroke counts
+    within half a stroke width of the predicted line and merely shifts it
+    sideways, so a waterway or a blue symbol beside the line can never draw
+    the search onto itself. Blue that reaches the edge of the search band has
+    an unknown width and is no evidence. Without a collinear thin stroke
+    there is no guide to remove.
+    """
+    columns, band = guide_band(mask, middle, slope, native)
+    first, last = band.argmax(1), 2*native-band[:, ::-1].argmax(1)
+    thin = band.any(1) & (last-first < native-1) & ~band[:, 0] & ~band[:, -1]
+    y, x = np.flatnonzero(thin)-mask.shape[0]/2, columns[thin, 0]+(first[thin]+last[thin])/2
+    if predicted:
+        offset, reach = x-middle-slope*y, max(2, native//2)
+        near = np.abs(offset) <= reach
+        # Blue that drifts from one side of the line to the other is a stream
+        # meeting it at a shallow angle, not a stroke lying on it.
+        if near.sum() < native*3 or abs(np.polyfit(y[near], offset[near], 1)[0])*np.ptp(y[near]) > reach:
+            return None
+        return float(middle+np.median(offset[near])), slope
+    if not thin.any():
+        return None
+    line = slope, middle+np.bincount(first[thin]+last[thin]).argmax()/2-native
+    for reach in (native/2, 2, 1.5):
+        near = np.abs(x-np.polyval(line, y)) <= reach
+        if near.sum() < native*3:
+            return None
+        line = np.polyfit(y[near], x[near], 1)
+    return (float(line[1]), float(line[0])) if abs(line[0]-slope) < .01 else None
+
+
+def erase_guide(guides, mask, line, native):
+    """Mark the stretches where a located guide runs alone along its line.
+
+    Only a stroke narrower than `native` whose rows add up to a meaningful
+    length is a guide; a few short blue marks on the line are not. Blue
+    that comes in across the band beside the line is something else: the
+    rows from where it traverses one flank to where it traverses the other
+    are left alone, so a stream crossing a guide at 15 degrees or more stays
+    unbroken (measured for strokes of 1-3 px) and a lake keeps its shore.
+    """
+    if line is None:
+        return
+    columns, band = guide_band(mask, *line, native)
+    half, reach, column = native//2, native//4, np.ones((native, 1), np.uint8)
+    # Course overprint smears the printed stroke a few pixels sideways:
+    # take the whole run of blue through the line on each row.
+    run = np.cumsum(band & ~np.pad(band, ((0, 0), (1, 0)))[:, :-1], 1)*band
+    centre = run[:, native-reach:native+reach+1].max(1, keepdims=True)
+    stroke = (run == centre) & (centre > 0)
+    crossed = np.zeros((len(band), 1), np.uint8)
+    for flank in band[:, :native-half], band[:, native+half+1:]:
+        # A steep stream needs many rows to pass a flank. What tells it from
+        # smear is that its blue hangs together from one edge to the other.
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(flank.astype(np.uint8), connectivity=8)
+        spans = stats[:, cv2.CC_STAT_WIDTH] == flank.shape[1]
+        spans[0] = False
+        crossed |= spans[labels].any(1, keepdims=True).astype(np.uint8)
+    crossed = cv2.morphologyEx(crossed, cv2.MORPH_CLOSE, np.ones((native*5, 1), np.uint8))
+    along = (stroke.any(1, keepdims=True) & (stroke.sum(1, keepdims=True) < native)
+             & ~stroke[:, :1] & ~stroke[:, -1:] & (crossed == 0)).astype(np.uint8)
+    # A small interruption does not end a guide, but only rows that really
+    # carry the stroke count towards its length.
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.morphologyEx(along, cv2.MORPH_CLOSE, column))
+    long = np.bincount(labels.ravel(), along.ravel(), len(stats)) >= native*3
+    long[0] = False
+    stroke &= (along > 0) & long[labels]
+    guides[np.nonzero(stroke)[0], columns[stroke]] = 255
 
 
 def water_obstacles(mask):
