@@ -1,0 +1,82 @@
+{
+  "checkedAt": "2026-11-28T11:44:55Z",
+  "scope": "Recognise every real sheet at hand and compare it with its checked record.\n\nSo far each new place has broken something, and a fix for one sheet is only\nsafe if the others still read the same. The sheets are the teacher's own and\nare not in the repository: they are found by content hash among the built-in\nimages, the local workbenches and `evidence/sheets/` (untracked; put a copy of\na new sheet there). A sheet that is not on this machine is reported as absent,\nnot as passed.\n\nThe record holds what recognition produced when its output was last accepted\nfor each sheet: the printed numbers, the other course symbols, the reference\ncards and where each lies in working pixels. The numbers were compared with\nthe sheet; the positions are the detector's own. It is a regression reference\nfor these sheets, not ground truth measured independently and not evidence\nabout sheets it does not list. `--record` rewrites it from the current output\nand should only follow a look at that output.\n",
+  "implementationSignature": "f57553d52ebedbef1da5cf94ae59a2c98f83d7fd187a7e99c4c99be8f00f56df",
+  "cases": [
+    {
+      "sheet": "中山公园—南头古城（2026-11-28 导入，31–62）",
+      "state": "recorded",
+      "differences": [],
+      "targets": 32,
+      "cards": 32,
+      "elapsedSec": 36.7
+    },
+    {
+      "sheet": "大沙河公园（31–62）",
+      "state": "recorded",
+      "differences": [],
+      "targets": 32,
+      "cards": 32,
+      "elapsedSec": 59.8
+    },
+    {
+      "sheet": "粤海校区拼版（31–47）",
+      "state": "recorded",
+      "differences": [],
+      "targets": 17,
+      "cards": 17,
+      "elapsedSec": 46.3
+    },
+    {
+      "sheet": "粤海校区拼版，微信压缩",
+      "state": "recorded",
+      "differences": [],
+      "targets": 17,
+      "cards": 17,
+      "elapsedSec": 37.5
+    },
+    {
+      "sheet": "丽湖校区（31–62）",
+      "state": "recorded",
+      "differences": [],
+      "targets": 32,
+      "cards": 32,
+      "elapsedSec": 55.9
+    },
+    {
+      "sheet": "深大定向图 1",
+      "state": "recorded",
+      "differences": [],
+      "targets": 10,
+      "cards": 0,
+      "elapsedSec": 49.1
+    },
+    {
+      "sheet": "深大定向图 2",
+      "state": "recorded",
+      "differences": [],
+      "targets": 6,
+      "cards": 0,
+      "elapsedSec": 9.9
+    },
+    {
+      "sheet": "深大定向图 3",
+      "state": "recorded",
+      "differences": [],
+      "targets": 16,
+      "cards": 0,
+      "elapsedSec": 22.5
+    },
+    {
+      "sheet": "中山公园底图（无课程标记）",
+      "state": "recorded",
+      "differences": [],
+      "targets": 0,
+      "cards": 0,
+      "elapsedSec": 7.3
+    }
+  ],
+  "peakRssMiB": 1290,
+  "absent": [],
+  "allSheetsAtHandUnchanged": true
+}

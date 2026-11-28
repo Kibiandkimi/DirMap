@@ -230,6 +230,7 @@ html.print-page, html.print-page body { height: auto; overflow: auto; background
 .group-quick { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 6px; } .chip-button { border: 1px solid #d6e2cf; background: #fff; color: #456a43; border-radius: 14px; padding: 5px 11px; font-size: 11px; } .chip-button:hover { background: #eef5e7; }
 .group-send { display: flex; gap: 8px; } .group-send input { flex: 1; min-width: 0; padding: 8px 10px; }
 .group-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 8px 0; }
+.numbering-notes { list-style: none; margin: 9px 0 4px; padding: 9px 11px; border: 1px solid #ead8b8; border-radius: 8px; background: #fcf7eb; color: #96794c; font-size: 10.5px; line-height: 1.75; } .numbering-notes li+li { margin-top: 3px; }
 .danger-button { border: 1px solid #e9a99e; background: #fdf0ee; color: #b42318; border-radius: 8px; padding: 7px 14px; font-size: 11px; font-weight: 600; } .danger-button:hover { background: #fbe1dc; }
 .group-messages { max-height: 190px; overflow-y: auto; margin: 6px 0 8px; padding: 4px 8px; border-radius: 8px; background: #f4f7ef; } .group-message { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; padding: 4px 0; font-size: 11px; color: #3d5a3c; } .group-message b { font-weight: 600; } .group-message small { margin-left: auto; color: #9aa98d; font-size: 9px; } .group-message.help { color: #b42318; } .group-message .text-button { padding: 0; }
 .group-host { display: flex; gap: 14px; }

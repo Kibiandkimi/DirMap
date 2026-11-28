@@ -125,3 +125,85 @@ def test_pale_patterns_over_green_and_black_lines_are_not_overprinted_ink():
     cv2.line(image, (0, 150), (299, 160), (20, 20, 20), 3)      # black path
     cv2.putText(image, '12', (100, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (20, 20, 20), 3)
     assert not overprinted_course_ink(image).any()
+
+
+def town_sheet():
+    """Open parkland with an old town of grey roofs printed against it, and a title beside both."""
+    image = np.full((900, 1200, 3), 255, np.uint8)
+    cv2.rectangle(image, (60, 60), (760, 420), (125, 220, 156), -1)
+    for y in range(432, 830, 50):
+        for x in range(60, 750, 70):
+            cv2.rectangle(image, (x, y), (x+60, y+40), (150, 150, 150), -1)
+    park = [(200, 150), (450, 300), (650, 120)]
+    town = [(170, 560), (430, 690), (640, 800), (300, 790)]
+    stray = [(1000, 200), (830, 120)]  # a title's ring-like character; a caption box against the map
+    for point in park+town+stray:
+        cv2.circle(image, point, 20, (190, 35, 165), 3, cv2.LINE_AA)
+    cv2.rectangle(image, (790, 80), (870, 160), (190, 35, 165), 3)
+    return image, park, town, stray
+
+
+def test_targets_among_grey_roofs_are_on_the_map_and_a_title_ring_is_not():
+    from dirmap.network_registration import map_footprint
+    from dirmap.vision import rings_on_map
+    image, park, town, stray = town_sheet()
+    rings = [{'pixel': [float(x), float(y)], 'radiusPx': 20.} for x, y in park+town+stray]
+    hull = map_footprint(image).astype(np.float32)
+    # The open land alone would leave the whole town out.
+    assert all(cv2.pointPolygonTest(hull, (float(x), float(y)), True) < -30 for x, y in town)
+    inside, outside = rings_on_map(image, rings)
+    assert [tuple(map(int, c['pixel'])) for c in inside] == park+town
+    assert [tuple(map(int, c['pixel'])) for c in outside] == stray
+
+
+def test_numbering_readmits_targets_beside_the_map_but_no_stray_ring():
+    from dirmap.vision import numbered_rings
+    ink = np.zeros((700, 1000), np.uint8)
+    places = {'far-36': (100, 100, 20), 'far-52': (300, 100, 20), 'far-40': (500, 100, 20), 'unread': (700, 100, 20),
+              'small-37': (100, 300, 12), 'again-33': (300, 300, 20), 'taken-38': (500, 300, 20), 'double-a': (700, 300, 20),
+              'double-b': (860, 300, 20)}
+    for x, y, radius in places.values():
+        cv2.circle(ink, (x, y), radius, 255, 3, cv2.LINE_AA)
+    outside = [{'id': name, 'pixel': [float(x), float(y)], 'radiusPx': float(radius), 'label': '', 'labelSource': 'unread',
+                'state': 'candidate'} for name, (x, y, radius) in places.items()]
+    controls = [{'id': f'c{n}', 'label': str(n), 'labelSource': 'tesseract', 'role': 'control', 'radiusPx': 20.,
+                 'pixel': [50.*(n-30), 600.], 'labelPixelBox': [50*(n-30)+25, 560, 50*(n-30)+60, 585]} for n in range(31, 36)]
+    controls[2]['labelPixelBox'] = [525, 255, 560, 280]  # the number a stray ring would also read
+    photos = [{'id': 'photo-1', 'label': '52'}, {'id': 'photo-2', 'label': '31'}]
+    reads = {'far-36': '36', 'far-52': '52', 'far-40': '40', 'small-37': '37', 'again-33': '33', 'taken-38': '38',
+             'double-a': '39', 'double-b': '39'}
+
+    def labeler(purple, rings, text):
+        for ring in rings:
+            if ring['id'] in reads:
+                x, y = ring['pixel']
+                ring.update(label=reads[ring['id']], labelSource='tesseract', labelConfidence=.95,
+                            labelPixelBox=[x+25, y-45, x+60, y-20])
+    masks = {'course_ink': ink, 'purple': ink, 'course_text': ink}
+    back = numbered_rings(outside, controls, photos, masks, labeler)
+    # 36 continues the numbering and 52 has a reference card. 40 has neither,
+    # 37 is not this sheet's ring size, 33 is on the map already, 38 would
+    # take a map target's own number and 39 is printed beside two rings.
+    assert sorted(ring['id'] for ring in back) == ['far-36', 'far-52']
+    assert all(ring['role'] == 'control' and ring['labelPixelBox'][0] > ring['pixel'][0] for ring in back)
+
+    def unused(*arguments):
+        raise AssertionError('every card has its target and no number is skipped: nothing to look for')
+    assert numbered_rings(outside, controls, [{'id': 'photo-2', 'label': '31'}], masks, unused) == []
+    controls[0]['labelSource'] = controls[1]['labelSource'] = controls[2]['labelSource'] = 'unread'
+    assert numbered_rings(outside, controls, photos, masks, unused) == []  # too few numbers read to speak of a sequence
+
+
+def test_a_sheet_with_reference_cards_keeps_its_targets_in_the_grey_town():
+    from dirmap.vision import analyze
+    image, park, town, stray = town_sheet()
+    rng = np.random.default_rng(3)
+    for row in range(3):
+        for column, tone in enumerate(((70, 120, 170), (160, 150, 80))):
+            x, y = 810+column*180, 330+row*150
+            image[y:y+140, x:x+170] = np.clip(np.asarray(tone)+rng.integers(-28, 29, (140, 170, 3)), 0, 255).astype(np.uint8)
+    result = analyze(image)
+    assert len(result['sheetPhotos']) == 6
+    found = sorted(tuple(int(round(v)) for v in c['pixel']) for c in result['controls'])
+    assert len(found) == len(park+town)
+    assert all(min(np.hypot(x-px, y-py) for px, py in found) < 3 for x, y in park+town)

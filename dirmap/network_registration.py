@@ -31,6 +31,38 @@ def map_footprint(image):
     return cv2.convexHull(contour).reshape(-1, 2).astype(float)
 
 
+def map_body(image):
+    """The printed map as one connected mass of ink, whatever its colours.
+
+    Colour does not say where a map ends: an old town is grey roofs between
+    pale streets, with no open yellow or green at all. Connection does. Roofs,
+    water, linework and fills hang together across streets a few pixels wide,
+    while a title, a legend or a caption is separated from them by paper.
+    Course-coloured ink is left out, so an overprinted title or a framed
+    caption box cannot bridge that gap; hairlines such as north guides, which
+    run on across the margin, are too thin to connect anything. Returns a
+    mask of the image's size with enclosed paper filled in, or None.
+    """
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    b, g, r = (channel.astype(np.int16) for channel in cv2.split(image))
+    paper = (hsv[:, :, 1] < 35) & (hsv[:, :, 2] > 208)
+    course = (r-g > 22) & (b-g > 18) & (r > 85) & (b > 75)
+    unit = max(1., max(image.shape[:2])/1400)
+    ink = cv2.morphologyEx((~paper & ~course).astype(np.uint8), cv2.MORPH_CLOSE,
+                           np.ones((max(5, round(15*unit)),)*2, np.uint8))
+    ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(3, round(3*unit)),)*2, np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
+    if count < 2:
+        return None
+    largest = 1+int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    if stats[largest, cv2.CC_STAT_AREA] < image.shape[0]*image.shape[1]*.10:
+        return None
+    outline, _ = cv2.findContours((labels == largest).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    body = np.zeros(image.shape[:2], np.uint8)
+    cv2.drawContours(body, outline, -1, 255, cv2.FILLED)
+    return body
+
+
 def registration_footprint(image):
     """Locate map ink when a forest sheet has little continuous colour.
 

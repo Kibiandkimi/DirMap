@@ -11,14 +11,14 @@ import cv2
 import numpy as np
 
 from .reference import polygon_properties
-from .symbols import classify_course_symbols, course_ink_mask
+from .symbols import classify_course_symbols, course_ink_mask, course_symbol
 from .overprint import annotation_mask, restore, continue_roof_boundaries
 from .stairs import detect_stairs
 from .hatching import lower_level_hatching
 from .protocol import TERRAIN_SCHEMA
 from .images import read_map_image
 from .sheet import photo_regions, numbered_panels, cartographic_image, photograph_mask, label_photos, label_last_photo, link_photos, fill_panel_gaps
-from .network_registration import map_footprint
+from .network_registration import map_footprint, map_body
 from .contours import extract as extract_contours
 from .point_symbols import recover_point_ink
 from .canopies import open_boundaries as canopy_boundaries
@@ -596,6 +596,90 @@ def accept_rings(candidates, purple):
     return accepted
 
 
+def rings_on_map(image, controls):
+    """Split course rings into those on the printed map and those beside it.
+
+    A collage also carries a title, captions and a legend, and a squarish
+    character such as 园 or 由 passes for a ring of the right size. The open
+    land's hull alone is not the map, though: it leaves out a quarter printed
+    as grey roofs and took every target of an old town for such a stray. A
+    ring belongs to the map when either the hull or the connected body of
+    printed ink holds its centre. Without either there is nothing to judge by.
+    """
+    height, width = image.shape[:2]
+    factor = min(1., 1400/max(height, width))
+    small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+    hull, body = map_footprint(small), map_body(small)
+    if hull is None and body is None:
+        return controls, []
+    outline = None if hull is None else (hull/factor).astype(np.float32)
+    away = None if body is None else cv2.distanceTransform(255-body, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)/factor
+    inside, outside = [], []
+    for control in controls:
+        x, y = control['pixel']
+        on_map = outline is not None and cv2.pointPolygonTest(outline, (x, y), True) >= -1.5*control['radiusPx']
+        if not on_map and away is not None:
+            row, column = min(away.shape[0]-1, int(y*factor)), min(away.shape[1]-1, int(x*factor))
+            on_map = away[row, column] <= control['radiusPx']
+        (inside if on_map else outside).append(control)
+    return inside, outside
+
+
+def numbered_rings(outside, controls, photos, masks, labeler):
+    """Readmit rings beside the map that the sheet's own numbering vouches for.
+
+    Where a map ends is a judgement about ink, and a map printed in two parts
+    or on tinted paper can defeat it. The numbering cannot be mistaken that
+    way: a ring of the sheet's own size whose printed number is that of a
+    reference card still without a target, or the neighbour of a number
+    already found, is a target. A stray in a title has no such number, and
+    where every card has its target and no number is skipped nothing is read.
+    """
+    normal = [c for c in controls if c.get('role', 'control') == 'control']
+    known = {c['label'] for c in normal if c.get('labelSource') != 'unread'}
+    if len(known) < 3 or not all(isinstance(label, str) and label.isdigit() for label in known):
+        return []
+    cards = {photo.get('label') for photo in photos}
+    numbers = {int(label) for label in known}
+    # Reading beside a stray takes seconds and finds nothing. Look only when
+    # the count does not come out: a card without a target, a number skipped.
+    if cards <= known and len(photos) <= len(known) and len(numbers) == max(numbers)-min(numbers)+1:
+        return []
+    radius = float(np.median([c['radiusPx'] for c in normal]))
+    taken = [c['labelPixelBox'] for c in normal if c.get('labelPixelBox')]
+    height, width = masks['purple'].shape
+    read = {}
+    for ring in outside:
+        symbol = course_symbol(masks['course_ink'], ring)
+        if symbol['role'] != 'control' or not .85*radius <= ring['radiusPx'] <= 1.18*radius:
+            continue
+        # Read the number beside this ring only: the sheet as a whole has
+        # been read once already, and that takes most of the time.
+        x0, y0 = np.maximum(0, np.floor(np.array(ring['pixel'])-ring['radiusPx']*5.5).astype(int))
+        x1, y1 = np.minimum([width, height], np.ceil(np.array(ring['pixel'])+ring['radiusPx']*5.5).astype(int))
+        local = {**ring, 'role': 'control', 'pixel': [ring['pixel'][0]-x0, ring['pixel'][1]-y0]}
+        labeler(masks['purple'][y0:y1, x0:x1], [local], masks['course_text'][y0:y1, x0:x1])
+        label = local.get('label')
+        if local.get('labelSource') != 'tesseract' or not label.isdigit() or label in known:
+            continue
+        box = (np.array(local['labelPixelBox'])+[x0, y0, x0, y0]).tolist()
+        # The number of a target on the map is not also a stray ring's.
+        if any(min(box[2], other[2]) > max(box[0], other[0]) and min(box[3], other[3]) > max(box[1], other[1])
+               for other in taken):
+            continue
+        ring.update(role='control', symbolGeometry=symbol, label=label, labelSource='tesseract',
+                    labelConfidence=local.get('labelConfidence'), labelPixelBox=box)
+        read.setdefault(label, []).append(ring)
+    read = {label: found[0] for label, found in read.items() if len(found) == 1}
+    accepted, pending = [], True
+    while pending:
+        pending = False
+        for label in sorted(read, key=int):
+            if label in cards or int(label)-1 in numbers or int(label)+1 in numbers:
+                numbers.add(int(label)); accepted.append(read.pop(label)); pending = True
+    return accepted
+
+
 def purple_restrictions(purple, controls, annotations=None):
     """Hatching has sustained local density; a circle or course line does not.
 
@@ -631,16 +715,33 @@ def analyze(image, labeler=None):
         del masks
         image = cartographic_image(original, photos)
         masks = colour_masks(image)
+    outside = []
     if len(photos) >= 3:
-        factor = min(1., 1400/max(height, width))
-        footprint = map_footprint(cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA))
-        if footprint is not None:
-            outline = (footprint/factor).astype(np.float32)
-            controls = [c for c in controls if cv2.pointPolygonTest(outline, tuple(c['pixel']), True) >= -1.5*c['radiusPx']]
+        controls, outside = rings_on_map(image, controls)
     classify_course_symbols(masks['course_ink'], controls)
     ocr = labeler(masks['purple'], controls, masks['course_text']) if labeler else None
     if labeler:
         label_photos(original, photos, controls)
+        readmitted = numbered_rings(outside, controls, photos, masks, labeler) if outside else []
+        if readmitted:
+            # Symbols found on their own, such as a lone start triangle, stay last.
+            lone = [c for c in controls if c['id'].startswith('start')]
+            rings = [c for c in controls if not c['id'].startswith('start')]+readmitted
+            controls = sorted(rings, key=lambda c: (c['pixel'][1], c['pixel'][0]))+lone
+            if isinstance(ocr, dict) and 'recognized' in ocr:
+                ocr['recognized'] += len(readmitted)
+        # The numbers on the map and on the cards are one list read twice:
+        # a target whose card is missing names the card still to be found.
+        numbers = {c['label'] for c in controls if c.get('role') == 'control' and c.get('labelSource') != 'unread'}
+        cardless = numbers-{photo.get('label') for photo in photos}
+        if cardless and all(label.isdigit() for label in numbers):
+            found = len(photos)
+            photos = numbered_panels(original, photos, controls, cardless)
+            if len(photos) != found:
+                label_photos(original, [photo for photo in photos[found:] if not photo.get('label')], controls)
+                del masks
+                image = cartographic_image(original, photos)
+                masks = colour_masks(image)
         label_last_photo(photos, controls)
     link_photos(photos, controls)
     features = registration_features(image, controls, masks)

@@ -210,3 +210,113 @@ def test_only_a_single_leftover_card_takes_the_single_leftover_number():
     photos[0].update(label='31'); del photos[1]
     label_last_photo(photos, controls)
     assert photos[-1]['label'] is None  # a card is undetected, so the spare number may be its own
+
+
+TONES = [(70, 120, 170), (160, 150, 80), (60, 90, 60), (90, 140, 170), (150, 120, 80), (100, 160, 120)]
+
+
+def numbered_album(rng, purple=(202, 49, 189)):
+    """Six equal cards with gutters and their numbers, as an album already found."""
+    image = np.full((900, 1400, 3), 255, np.uint8)
+    boxes = [[60+col*180, 60+row*150, 230+col*180, 200+row*150] for row in range(3) for col in range(2)]
+    for index, box in enumerate(boxes):
+        paint_card(image, box, TONES[index], rng, str(31+index), purple)
+    return image, boxes
+
+
+def paint_card(image, box, tone, rng, number, purple=(202, 49, 189), joined=False):
+    x0, y0, x1, y1 = box
+    noise = rng.integers(-28, 29, (y1-y0, x1-x0, 3))
+    image[y0:y1, x0:x1] = np.clip(np.asarray(tone)+noise, 0, 255).astype(np.uint8)
+    if joined:
+        # A bold 4 runs into the digit beside it: the number prints as one blob.
+        for shift, digit in zip((0, 15), number):
+            cv2.putText(image, digit, (x1-45+shift, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 1., purple, 3, cv2.LINE_AA)
+    else:
+        cv2.putText(image, number, (x1-45, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 1., purple, 2, cv2.LINE_AA)
+
+
+def course_circles(image, purple=(202, 49, 189)):
+    controls = [{'pixel': [700, 150], 'radiusPx': 22}, {'pixel': [900, 300], 'radiusPx': 22}, {'pixel': [1100, 150], 'radiusPx': 22}]
+    for control in controls:
+        cv2.circle(image, tuple(control['pixel']), 22, purple, 3)
+    return controls
+
+
+def test_a_number_whose_digits_touch_still_names_its_card():
+    rng = np.random.default_rng(11)
+    image, boxes = numbered_album(rng)
+    lone = [[520, 620, 690, 760], [1080, 620, 1250, 760]]
+    paint_card(image, lone[0], (90, 140, 170), rng, '44', joined=True)
+    paint_card(image, lone[1], (150, 120, 80), rng, '34', joined=True)
+    controls = course_circles(image)
+    found = photo_regions(image)
+    assert len(found) == 6  # the two cards standing alone are no album by layout
+    completed = numbered_panels(image, found, controls)
+    assert len(completed) == 8
+    assert all(max(overlap(box, p['pixelBox']) for p in completed) > .9 for box in boxes+lone)
+
+
+def test_cards_printed_edge_to_edge_are_parted_where_the_pictures_change():
+    rng = np.random.default_rng(23)
+    image, boxes = numbered_album(rng)
+    strip = [[700+index*170, 500, 870+index*170, 640] for index in range(3)]
+    for index, (box, tone) in enumerate(zip(strip, ((70, 120, 170), (160, 150, 80), (60, 90, 60)))):
+        paint_card(image, box, tone, rng, str(37+index))
+    # A pale strip of sky just inside the middle card looks like a gutter
+    # beside the real edge, where the two pictures meet without one.
+    x0, y0, x1, y1 = strip[1]
+    image[y0+8:y1-34, x0+8:x0+20] = 252
+    controls = course_circles(image)
+    found = photo_regions(image)
+    assert len(found) == 6
+    completed = numbered_panels(image, found, controls)
+    assert len(completed) == 9
+    assert all(max(overlap(box, p['pixelBox']) for p in completed) > .95 for box in strip)
+
+
+def test_a_card_cut_short_under_an_open_sky_ends_where_its_row_does():
+    rng = np.random.default_rng(31)
+    image, boxes = numbered_album(rng)
+    row = [[700, 500, 870, 640], [880, 500, 1050, 640]]
+    paint_card(image, row[0], (70, 120, 170), rng, '37')
+    paint_card(image, row[1], (160, 150, 80), rng, '38')
+    image[500:552, 880:1050] = 253  # more than a third of the card is overcast sky
+    controls = course_circles(image)
+    known = [{'id': f'photo-{index+1}', 'pixelBox': box, 'label': None} for index, box in enumerate(boxes)]
+    known.append({'id': 'photo-7', 'pixelBox': [880, 552, 1050, 640], 'label': None})
+    completed = numbered_panels(image, known, controls)
+    assert len(completed) == 8
+    assert all(max(overlap(box, p['pixelBox']) for p in completed) > .93 for box in row)
+
+
+def test_a_course_number_without_a_card_claims_the_card_that_prints_it(monkeypatch):
+    # Cards of mixed formats printed edge to edge, as on the campus sheets:
+    # nothing but two gutters stands behind a plain sign in their corner.
+    image = np.full((900, 1400, 3), 255, np.uint8)
+    rng = np.random.default_rng(47)
+    purple = (202, 49, 189)
+    boxes = [[60+col*180, 60+row*(150+20*col), 230+col*180, 200+row*(150+20*col)+25*col] for row in range(3) for col in range(2)]
+    for index, box in enumerate(boxes):
+        paint_card(image, box, TONES[index], rng, str(31+index))
+    sign, beside, below = [700, 500, 870, 640], [870, 500, 1040, 640], [700, 640, 870, 780]
+    image[500:640, 700:870] = (110, 70, 40)
+    cv2.putText(image, 'GATE', (712, 560), cv2.FONT_HERSHEY_SIMPLEX, .7, (235, 235, 235), 2)
+    cv2.putText(image, '37', (825, 630), cv2.FONT_HERSHEY_SIMPLEX, 1., purple, 2, cv2.LINE_AA)
+    image[500:640, 870:1040] = (105, 75, 45)   # a neighbour of nearly the same blue
+    image[640:780, 700:870] = (115, 66, 38)
+    # The same number in the printed instructions, on paper, is no card.
+    cv2.putText(image, '37', (1200, 860), cv2.FONT_HERSHEY_SIMPLEX, 1., purple, 2, cv2.LINE_AA)
+    controls = course_circles(image)
+    found = photo_regions(image)
+    assert len(found) == 6
+    assert len(numbered_panels(image, found, controls)) == 6  # layout alone does not vouch for the sign
+
+    def read(image, photos, controls=()):
+        for photo in photos:
+            photo.update(label='37', labelSource='tesseract')
+    monkeypatch.setattr('dirmap.sheet.label_photos', read)
+    assert len(numbered_panels(image, found, controls, {'40'})) == 6  # some other number is wanted
+    completed = numbered_panels(image, found, controls, {'37'})
+    assert len(completed) == 7 and completed[-1]['label'] == '37'
+    assert overlap(sign, completed[-1]['pixelBox']) > .8

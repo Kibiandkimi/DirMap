@@ -24,6 +24,7 @@ data/elevation/
 /dirmap/public-samples.json
 /dirmap/public-samples.tmp
 evidence/checkpoints/
+evidence/sheets/
 test-results/
 playwright-report/
 .env

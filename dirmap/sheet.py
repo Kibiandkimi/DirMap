@@ -124,7 +124,7 @@ def _split_joined_panels(candidates, separator, purple, image):
     return result
 
 
-def _restore_cut_edges(photos, separator, purple):
+def _restore_cut_edges(photos, separator, purple, limit=.3):
     """Give back the pale margin of a card that was mistaken for its gutter.
 
     Sky, a white wall or a road marking at the rim of a photograph looks like
@@ -132,6 +132,7 @@ def _restore_cut_edges(photos, separator, purple):
     The album's own card size bounds the repair. A course-coloured frame rule
     is direct evidence of the edge; without one, an edge shared with other
     cards of the same row or column is used. Otherwise the box is left alone.
+    `limit` is the largest share of a card that may have been lost this way.
     """
     for photo in photos:
         box = photo['box']
@@ -146,7 +147,7 @@ def _restore_cut_edges(photos, separator, purple):
             slack = typical*.04
             for side in (axis, axis+2):
                 reach = typical-(box[axis+2]-box[axis])
-                if not slack < reach < typical*.3:
+                if not slack < reach < typical*limit:
                     break
                 sign = -1 if side == axis else 1
                 limit = separator.shape[across]
@@ -370,13 +371,55 @@ def fill_panel_gaps(image, photos, controls=()):
     return photos
 
 
-def numbered_panels(image, photos, controls):
+def _edge_steps(area):
+    """How much of a straight boundary separates two pictures, per position.
+
+    Photographs printed side by side leave no gutter, yet nearly every
+    stretch of their common edge parts different colours. `area` is laid out
+    with the candidate boundaries as columns. Texture inside one photograph
+    averages out over a block, and a pole or a horizon crosses only part of
+    a side. Entry c scores the boundary just before column c: the share of
+    eight blocks that change across it, or zero unless most of them do.
+    """
+    change = np.zeros((8, area.shape[1]), np.float32)
+    if area.shape[0] >= 16 and area.shape[1] >= 4:
+        blocks = np.stack([part.mean(axis=0) for part in np.array_split(area.astype(np.float32), 8)])
+        before, after = (blocks[:, :-3]+blocks[:, 1:-2])/2, (blocks[:, 2:-1]+blocks[:, 3:])/2
+        change[:, 2:-1] = np.abs(after-before).sum(axis=2)
+    share = (change > 45).mean(axis=0)
+    return np.where((share >= .75) & (np.median(change, axis=0) >= 80), share, 0.)
+
+
+def _settle_pair(positions, evidence, start, size, slack):
+    """The two opposite sides, one card apart, that the page supports best."""
+    low, high = positions
+    span = high[None, :]-low[:, None]
+    score = (evidence[0][:, None]+evidence[1][None, :]-.01*np.abs(span-size)/slack
+             -.002*(np.abs(low-start[0])[:, None]+np.abs(high-start[1])[None, :]))
+    score[np.abs(span-size) > slack] = -np.inf
+    if not np.isfinite(score).any():
+        return None
+    return np.unravel_index(int(np.argmax(score)), score.shape)
+
+
+def numbered_panels(image, photos, controls, wanted=None):
     """Complete less regular albums using their repeated printed card labels.
 
     Some cards touch the map, or two photographs have no white gutter. A
     known album supplies label size and panel proportions; standalone labels
     of that size propose additional crops. A crop must have photographic
     content and rectangular edges, and cannot overlap a course circle.
+
+    Map fills are as textured as photographs, so what tells a card from a
+    stretch of map is its sides. A side counts when a gutter or the edge of
+    another picture runs along it. In an album of equal cards the two sides
+    of a pair are also one card apart, which decides between a real edge and
+    a pale sky or a white sign that only looks like a gutter.
+
+    `wanted` are course numbers still without a card once everything has been
+    read. For those the printed number is itself the evidence: a label that
+    reads as one of them, is not the map's own label of that target and has
+    picture content and two sides behind it is that target's card.
     """
     if len(photos) < 3:
         return photos
@@ -420,7 +463,7 @@ def numbered_panels(image, photos, controls):
             left, top = rect[:, :2].min(axis=0)
             right, bottom = (rect[:, :2]+rect[:, 2:]).max(axis=0)
             groups.append(np.array([left, top, right, bottom], float))
-    examples = []
+    examples, widths = [], []
     for photo, box in zip(photos, boxes):
         options = [group for group in groups if group[0] > box[0]+(box[2]-box[0])*.4 and group[2] <= box[2]+2
                    and group[1] > box[1]+(box[3]-box[1])*.6 and group[3] <= box[3]+2]
@@ -428,13 +471,26 @@ def numbered_panels(image, photos, controls):
             group = min(options, key=lambda g: np.linalg.norm(box[2:]-g[2:]))
             photo['numberPixelBox'] = [int(round(v/factor)) for v in group]
             examples.append([*(box[2:]-box[:2]), *np.maximum(2, box[2:]-group[2:])])
+            widths.append(group[2]-group[0])
     if len(examples) < 2:
         return photos
+    # A bold 4 touches the digit beside it, and the pair prints as one blob
+    # too wide for a digit: as tall as the digits and as wide as the numbers
+    # already read on this sheet, it is a number all the same.
+    groups += [np.array([x, y, x+w, y+h], float) for x, y, w, h, area in stats[1:]
+               if typical*.8 <= h <= typical*1.22 and w >= h*1.1 and min(widths)*.85 <= w <= max(widths)*1.15 and area > w*h*.2]
     panel_w, panel_h, pad_x, pad_y = np.median(examples, axis=0)
+    sizes = np.asarray(examples)[:, :2]
+    # One card size throughout, or an album of mixed formats?
+    uniform = len(examples) >= 4 and bool(np.all(np.mean(np.abs(sizes/[panel_w, panel_h]-1) <= .03, axis=0) >= .8))
+    claimed = [np.array(c['labelPixelBox'])*factor for c in controls if c.get('labelPixelBox')] if wanted is not None else []
+    wanted = set(wanted or ())
     for group in groups:
         middle = (group[:2]+group[2:])/2
         if any(np.all(middle >= box[:2]) and np.all(middle <= box[2:]) for box in boxes):
             continue
+        if any(np.all(middle >= box[:2]-2) and np.all(middle <= box[2:]+2) for box in claimed):
+            continue  # the number printed beside a target on the map
         w, h = panel_w, panel_h  # label font size can change independently
         right, bottom = group[2:]+[pad_x, pad_y]
         initial = np.rint([right-w, bottom-h, right, bottom]).astype(int)
@@ -444,7 +500,7 @@ def numbered_panels(image, photos, controls):
         left, top, right, bottom = initial
         if right <= left or bottom <= top:
             continue
-        fitted, edges = [], []
+        fitted, edges, windows, gutters = [], [], [], []
         for side, (axis, value, span) in enumerate(((0, left, w), (1, top, h), (0, right, w), (1, bottom, h))):
             lo = max(0, int(value-span*.12)); hi = min(small.shape[1-axis]-1, int(value+span*.12))
             positions = np.arange(lo, hi+1)
@@ -457,8 +513,33 @@ def numbered_panels(image, photos, controls):
             values = separator[top:bottom, positions].mean(axis=0) if axis == 0 else separator[positions, left:right].mean(axis=1)
             best = int(np.argmax(values-np.abs(positions-value)*.002))
             fitted.append(int(positions[best])); edges.append(float(values[best]))
+            windows.append(positions); gutters.append(values)
         if len(fitted) != 4:
             continue
+        support = list(edges)
+        for axis in (0, 1) if uniform else ():
+            size, pair = (w, h)[axis], (axis, axis+2)
+            slack = max(2., size*.03)
+            weakest = min(edges[side] for side in pair)
+            if weakest >= .55 and abs(fitted[axis+2]-fitted[axis]-size) <= slack:
+                continue
+            evidence = []
+            for side in pair:
+                first, last = windows[side][0], windows[side][-1]
+                area = (small[top:bottom, max(0, first-2):last+3] if axis == 0
+                        else small[max(0, first-2):last+3, left:right].transpose(1, 0, 2))
+                steps = np.zeros(len(windows[side]))
+                changes = _edge_steps(area)[first-max(0, first-2):][:len(steps)]
+                steps[:len(changes)] = changes
+                evidence.append(np.maximum(gutters[side], steps))
+            chosen = _settle_pair([windows[side] for side in pair], evidence, [initial[side] for side in pair], size, slack)
+            if chosen is None or (weakest >= .9 and min(along[index] for along, index in zip(evidence, chosen)) < .9):
+                continue  # two clear gutters: a card of another format, not a misfit
+            for side, along, index in zip(pair, evidence, chosen):
+                fitted[side] = int(windows[side][index])
+                # A side the page supported before the two were settled stays supported.
+                support[side] = max(float(along[index]), edges[side] if edges[side] >= .55 else 0.)
+                edges[side] = float(gutters[side][index])
         x0, y0, x1, y1 = fitted
         if not (.65*w < x1-x0 < 1.35*w and .65*h < y1-y0 < 1.35*h):
             continue
@@ -474,17 +555,35 @@ def numbered_panels(image, photos, controls):
         clean[course_ink] = 255
         texture = _texture(clean)
         content = ((hsv[y0:y1, x0:x1, 2] < 248) | (hsv[y0:y1, x0:x1, 1] > 20)) & ~course_ink
-        if content.mean() < .4 or not ((sum(v >= .55 for v in edges) >= 3 and texture >= 1.) or
-                                       (sum(v >= .55 for v in edges) >= 2 and texture >= 2.6)):
+        sides = sum(v >= .55 for v in support)
+        if content.mean() < .4:
             continue
         box = np.array(fitted, float)
         if any(max(0, min(box[2], p[2])-max(box[0], p[0]))*max(0, min(box[3], p[3])-max(box[1], p[1])) >
                .5*(box[2]-box[0])*(box[3]-box[1]) for p in boxes):
             continue
+        card = {'id': f'photo-{len(photos)+1}', 'pixelBox': [int(round(v/factor)) for v in fitted],
+                'numberPixelBox': [int(round(v/factor)) for v in group],
+                'confidence': .78, 'layoutRecovered': True, 'label': None, 'labelSource': 'unread'}
+        if not ((sides >= 3 and texture >= 1.) or (sides >= 2 and texture >= 2.6)):
+            if sides < 2 or not wanted:
+                continue
+            label_photos(image, [card], controls)
+            if card['label'] not in wanted:
+                continue
+        wanted.discard(card['label'])
         boxes.append(box)
-        photos.append({'id': f'photo-{len(photos)+1}', 'pixelBox': [int(round(v/factor)) for v in fitted],
-                       'numberPixelBox': [int(round(v/factor)) for v in group],
-                       'confidence': .78, 'layoutRecovered': True, 'label': None, 'labelSource': 'unread'})
+        photos.append(card)
+    if uniform:
+        # Only now are a short card's neighbours known. Under an open sky
+        # nearly half a card can pass for paper; the row it stands in shows
+        # where it really ends.
+        cards = [{'box': [int(round(v)) for v in box]} for box in boxes]
+        before = [list(card['box']) for card in cards]
+        _restore_cut_edges(cards, separator, purple, .45)
+        for photo, card, old in zip(photos, cards, before):
+            if card['box'] != old:
+                photo['pixelBox'] = [int(round(v/factor)) for v in card['box']]
     return photos
 
 

@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures';
-import { teachingSheet, openSheet, finished } from './sheet-fixture';
+import { teachingSheet, openSheet, finished, editableControl } from './sheet-fixture';
 
 test('phone reference cards, approach previews and released photos work offline', async ({ page, context }) => {
   test.setTimeout(180000);
@@ -118,4 +118,25 @@ test('teacher reviews printed contours and contributes them to shared terrain', 
     }
     await page.request.delete(`/api/maps/${asset.id}`);
   }
+});
+
+test('the numbering check names a reference photo left without a target and clears once the count comes out', async ({ page }) => {
+  test.setTimeout(120000);
+  const { asset, state } = await teachingSheet(page);
+  try {
+    await openSheet(page, asset.id);
+    await expect(page.locator('#sheet-photo-album')).toBeVisible();
+    await expect(page.locator('#numbering-notes')).toBeHidden();
+    const without = state.controls.filter((c: any) => c.label !== '32').map(editableControl);
+    const dropped = await page.request.patch(`/api/maps/${asset.id}`, { data: { version: state.version, controls: without } });
+    expect(dropped.ok(), await dropped.text()).toBe(true);
+    await openSheet(page, asset.id);
+    await expect(page.locator('#numbering-notes li')).toHaveText(['参考照片 32 没有对应的目标']);
+    await page.locator('#numbering-notes').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: '/tmp/dirmap-numbering-notes.png' });
+    const restored = await page.request.patch(`/api/maps/${asset.id}`, { data: { version: (await dropped.json()).version, controls: state.controls.map(editableControl) } });
+    expect(restored.ok(), await restored.text()).toBe(true);
+    await openSheet(page, asset.id);
+    await expect(page.locator('#numbering-notes')).toBeHidden();
+  } finally { await page.request.delete(`/api/maps/${asset.id}`); }
 });

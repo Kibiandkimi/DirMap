@@ -18,10 +18,16 @@ def main():
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument('--force', action='store_true', help='Reprocess and replace prior recognition/teacher edits')
     parser.add_argument('--asset', help='Process only this map ID')
+    parser.add_argument('--workspace', default=store.LEGACY, help="Act on this account's workbench instead of the original one")
     actions.add_argument('--refresh-ocr', action='store_true', help='Refresh automatic labels, retaining teacher labels and geometry')
     actions.add_argument('--refresh-terrain', action='store_true', help='Refresh traversability while preserving controls, registration and edits')
     actions.add_argument('--refresh-recognition', action='store_true', help='Refresh automatic controls and terrain, preserving existing registration and teacher corrections')
     args = parser.parse_args()
+    with store.using(args.workspace):
+        prepare(args)
+
+
+def prepare(args):
     for asset in store.catalog():
         if args.asset and asset['id'] != args.asset:
             continue

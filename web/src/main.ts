@@ -10,6 +10,7 @@ import { OffRouteMonitor, remainingPath } from './navigation';
 import { installOffline, saveOfflineCourse } from './offline';
 import { draftControlIds, parseCustomRoutes, routeToken } from './course-routes';
 import { compareControls, sortedControls } from './control-order';
+import { numberingNotes } from './numbering';
 import { routePickerHtml } from './route-picker';
 import { showSheetPhotos, referencePhotoButton } from './sheet-photos';
 import { showContours } from './contours';
@@ -245,7 +246,7 @@ async function renderReleases() {
 }
 $('course-mode').insertAdjacentHTML('beforeend', '<option value="mixed_coverage">全员必到 + 其余点全班分担</option>');
 $('course-mode').insertAdjacentHTML('beforeend', '<option value="custom">自定义每队路线</option>');
-$('control-list').insertAdjacentHTML('beforebegin', '<button id="sheet-photo-album" class="soft-button wide hidden">原图参考照片</button>');
+$('control-list').insertAdjacentHTML('beforebegin', '<button id="sheet-photo-album" class="soft-button wide hidden">原图参考照片</button><ul id="numbering-notes" class="numbering-notes hidden" aria-label="编号核对"></ul>');
 $('student-stops').insertAdjacentHTML('afterend', '<button id="student-reference-album" class="soft-button wide hidden">原图参考照片</button>');
 $('terrain-summary').insertAdjacentHTML('afterend', '<button id="contour-review" class="soft-button wide hidden">等高线辅助地形</button>');
 $('plan-button').insertAdjacentHTML('beforebegin', '<section id="custom-routes" class="custom-routes hidden"><div class="section-title"><h2>每队目标点序</h2><button id="custom-fill" class="text-button">按列表填入各队</button></div><p class="muted compact">按到访顺序填写目标编号，用空格、逗号或 → 分隔。也可在地图上依次点选。各点之间自动沿可通行路段连接。</p><div id="custom-team-routes"></div><p id="custom-route-error" class="danger" role="status"></p></section>');
@@ -736,6 +737,7 @@ function renderState() {
     $('control-list').innerHTML = `<div class="empty-small">${activeId ? '点击“自动识别与配准”开始。' : '先导入地图。'}</div>`;
     $('control-count').textContent = '尚未识别目标';
     $('sheet-photo-album').classList.add('hidden');
+    $('numbering-notes').classList.add('hidden');
     $('contour-review').classList.add('hidden');
     $('registration-quality').textContent = '完成自动处理后显示匹配结果。';
     $('terrain-summary').textContent = '完成自动处理后显示通行候选。';
@@ -746,6 +748,11 @@ function renderState() {
   $('control-count').textContent = `${state.controls.filter(c => c.required).length} / ${state.controls.length} 个目标已选`;
   $('sheet-photo-album').classList.toggle('hidden', !state.sheetPhotos?.length);
   $('sheet-photo-album').textContent = `原图参考照片 · ${state.sheetPhotos?.length ?? 0} 张`;
+  // The numbers beside the circles and on the photos are one list printed
+  // twice; where they disagree, say which number to look at.
+  const notes = numberingNotes(state.controls, state.sheetPhotos);
+  $('numbering-notes').classList.toggle('hidden', !notes.length);
+  $('numbering-notes').innerHTML = notes.map(note => `<li>${e(note)}</li>`).join('');
   $('contour-review').classList.toggle('hidden', !state.contours?.length);
   $('contour-review').textContent = `等高线与地形 · ${state.contours?.length ?? 0} 条`;
   const numbered = state.controls.filter(c => (c.role ?? 'control') === 'control').map(c => c.label);
