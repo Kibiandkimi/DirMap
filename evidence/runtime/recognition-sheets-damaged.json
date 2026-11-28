@@ -1,0 +1,766 @@
+{
+  "checkedAt": "2026-11-28T14:48:12Z",
+  "scope": "How much of each recorded sheet survives resizing, recompression and a margin.\n\nNothing is asserted: a small recompressed copy does lose numbers. The\ncounts show where, and whether a change makes them better or worse.\n",
+  "implementationSignature": "4a0828e3189b300110a6a7861d2bb6ebd4b6faf3c40af173c5688d64dbb39f99",
+  "cases": [
+    {
+      "sheet": "中山公园—南头古城（2026-11-28 导入，31–62）",
+      "damage": "缩小一半",
+      "workingSize": [
+        1264,
+        1540
+      ],
+      "targets": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "中山公园—南头古城（2026-11-28 导入，31–62）",
+      "damage": "JPEG 55",
+      "workingSize": [
+        2529,
+        3080
+      ],
+      "targets": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "中山公园—南头古城（2026-11-28 导入，31–62）",
+      "damage": "四周加白边",
+      "workingSize": [
+        3145,
+        3696
+      ],
+      "targets": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "中山公园—南头古城（2026-11-28 导入，31–62）",
+      "damage": "长边 1600、JPEG 70",
+      "workingSize": [
+        1314,
+        1600
+      ],
+      "targets": {
+        "right": 28,
+        "wrong": [
+          "60→66",
+          "55→58",
+          "52→62",
+          "56→55"
+        ],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 28,
+        "wrong": [],
+        "unread": [
+          "54→None",
+          "58→None",
+          "59→None",
+          "46→None"
+        ],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "大沙河公园（31–62）",
+      "damage": "缩小一半",
+      "workingSize": [
+        2048,
+        1394
+      ],
+      "targets": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "大沙河公园（31–62）",
+      "damage": "JPEG 55",
+      "workingSize": [
+        4096,
+        2789
+      ],
+      "targets": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 30,
+        "wrong": [],
+        "unread": [
+          "44→None",
+          "46→None"
+        ],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "大沙河公园（31–62）",
+      "damage": "四周加白边",
+      "workingSize": [
+        4916,
+        3609
+      ],
+      "targets": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "大沙河公园（31–62）",
+      "damage": "长边 1600、JPEG 70",
+      "workingSize": [
+        1600,
+        1089
+      ],
+      "targets": {
+        "right": 31,
+        "wrong": [],
+        "unread": [
+          "40→待核4"
+        ],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 26,
+        "wrong": [],
+        "unread": [
+          "32→None",
+          "31→None",
+          "36→None",
+          "58→None",
+          "59→None",
+          "62→None"
+        ],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "粤海校区拼版（31–47）",
+      "damage": "缩小一半",
+      "workingSize": [
+        1807,
+        2048
+      ],
+      "targets": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "粤海校区拼版（31–47）",
+      "damage": "JPEG 55",
+      "workingSize": [
+        3614,
+        4096
+      ],
+      "targets": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "粤海校区拼版（31–47）",
+      "damage": "四周加白边",
+      "workingSize": [
+        4434,
+        4916
+      ],
+      "targets": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "粤海校区拼版（31–47）",
+      "damage": "长边 1600、JPEG 70",
+      "workingSize": [
+        1412,
+        1600
+      ],
+      "targets": {
+        "right": 11,
+        "wrong": [
+          "32→42"
+        ],
+        "unread": [
+          "31→待核9",
+          "43→待核10",
+          "37→待核14",
+          "36→待核15",
+          "35→待核17"
+        ],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 14,
+        "wrong": [
+          "45→49"
+        ],
+        "unread": [],
+        "lost": [
+          "31",
+          "46"
+        ],
+        "notOnTheSheet": [
+          "31",
+          "46"
+        ]
+      }
+    },
+    {
+      "sheet": "粤海校区拼版，微信压缩",
+      "damage": "缩小一半",
+      "workingSize": [
+        1806,
+        2048
+      ],
+      "targets": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "粤海校区拼版，微信压缩",
+      "damage": "JPEG 55",
+      "workingSize": [
+        3613,
+        4096
+      ],
+      "targets": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 16,
+        "wrong": [],
+        "unread": [],
+        "lost": [
+          "31"
+        ],
+        "notOnTheSheet": [
+          "31"
+        ]
+      }
+    },
+    {
+      "sheet": "粤海校区拼版，微信压缩",
+      "damage": "四周加白边",
+      "workingSize": [
+        4433,
+        4916
+      ],
+      "targets": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 17,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "粤海校区拼版，微信压缩",
+      "damage": "长边 1600、JPEG 70",
+      "workingSize": [
+        1411,
+        1600
+      ],
+      "targets": {
+        "right": 9,
+        "wrong": [
+          "46→44",
+          "31→41"
+        ],
+        "unread": [
+          "42→待核8",
+          "32→待核11",
+          "39→待核12",
+          "36→待核15",
+          "35→待核17",
+          "47→待核18"
+        ],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 14,
+        "wrong": [],
+        "unread": [
+          "41→None"
+        ],
+        "lost": [
+          "31",
+          "47"
+        ],
+        "notOnTheSheet": [
+          "31"
+        ]
+      }
+    },
+    {
+      "sheet": "丽湖校区（31–62）",
+      "damage": "缩小一半",
+      "workingSize": [
+        1698,
+        2024
+      ],
+      "targets": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "丽湖校区（31–62）",
+      "damage": "JPEG 55",
+      "workingSize": [
+        3396,
+        4047
+      ],
+      "targets": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "丽湖校区（31–62）",
+      "damage": "四周加白边",
+      "workingSize": [
+        4206,
+        4857
+      ],
+      "targets": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 32,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "丽湖校区（31–62）",
+      "damage": "长边 1600、JPEG 70",
+      "workingSize": [
+        1343,
+        1600
+      ],
+      "targets": {
+        "right": 30,
+        "wrong": [
+          "51→54"
+        ],
+        "unread": [
+          "54→待核25"
+        ],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 23,
+        "wrong": [
+          "36→34"
+        ],
+        "unread": [
+          "34→None",
+          "46→None",
+          "48→None",
+          "53→None",
+          "51→None",
+          "55→None",
+          "56→None"
+        ],
+        "lost": [
+          "59"
+        ],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 1",
+      "damage": "缩小一半",
+      "workingSize": [
+        824,
+        1088
+      ],
+      "targets": {
+        "right": 10,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 1",
+      "damage": "JPEG 55",
+      "workingSize": [
+        1649,
+        2176
+      ],
+      "targets": {
+        "right": 10,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 1",
+      "damage": "四周加白边",
+      "workingSize": [
+        2085,
+        2612
+      ],
+      "targets": {
+        "right": 10,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 1",
+      "damage": "长边 1600、JPEG 70",
+      "workingSize": [
+        1212,
+        1600
+      ],
+      "targets": {
+        "right": 10,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 2",
+      "damage": "缩小一半",
+      "workingSize": [
+        493,
+        368
+      ],
+      "targets": {
+        "right": 5,
+        "wrong": [
+          "36→38"
+        ],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 2",
+      "damage": "JPEG 55",
+      "workingSize": [
+        986,
+        735
+      ],
+      "targets": {
+        "right": 6,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 2",
+      "damage": "四周加白边",
+      "workingSize": [
+        1184,
+        933
+      ],
+      "targets": {
+        "right": 6,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 3",
+      "damage": "缩小一半",
+      "workingSize": [
+        1278,
+        1292
+      ],
+      "targets": {
+        "right": 16,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 3",
+      "damage": "JPEG 55",
+      "workingSize": [
+        2555,
+        2585
+      ],
+      "targets": {
+        "right": 16,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 3",
+      "damage": "四周加白边",
+      "workingSize": [
+        3071,
+        3101
+      ],
+      "targets": {
+        "right": 16,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    },
+    {
+      "sheet": "深大定向图 3",
+      "damage": "长边 1600、JPEG 70",
+      "workingSize": [
+        1581,
+        1600
+      ],
+      "targets": {
+        "right": 16,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      },
+      "cards": {
+        "right": 0,
+        "wrong": [],
+        "unread": [],
+        "lost": [],
+        "notOnTheSheet": []
+      }
+    }
+  ]
+}

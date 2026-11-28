@@ -161,6 +161,7 @@ python3 -B tools/verify_dashahe_real.py       # 大沙河实图、照片、配�
 python3 -B tools/verify_contour_terrain.py    # 本地大沙河 KML 与相对等高线，临时重建对照
 python3 -B tools/verify_sheet_photos.py       # 大沙河与两种校园拼版编码，检查裁切、编号和关联
 python3 -B tools/verify_sheets.py             # 本机现有的全部真实图幅重新识别，与上次核对过的记录逐项比较（改识别前后各跑一次）
+python3 -B tools/verify_sheets.py --damage    # 每张图缩小、重新压缩、加白边后还能读对多少目标和参考照片（只报告，约 25 分钟）
 python3 -B tools/verify_network_variants.py   # 道路配准变体；当前有 3 种边界覆盖缺项，会返回非零
 python3 -B tools/verify_detection.py          # 新照片拼版图及缩放/白边/JPEG 变体，完全从图像重识别
 python3 -B tools/verify_runtime.py            # 全图优先检查，再测可达子集

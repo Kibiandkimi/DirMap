@@ -320,3 +320,81 @@ def test_a_course_number_without_a_card_claims_the_card_that_prints_it(monkeypat
     completed = numbered_panels(image, found, controls, {'37'})
     assert len(completed) == 7 and completed[-1]['label'] == '37'
     assert overlap(sign, completed[-1]['pixelBox']) > .8
+
+
+def test_a_targets_own_number_and_a_number_in_a_line_of_text_propose_no_card():
+    rng = np.random.default_rng(53)
+    purple = (202, 49, 189)
+    image, boxes = numbered_album(rng)
+    # A stretch of map whose edges and a pale road happen to lie where the
+    # sides of a card would: all that is missing is that it is not a card.
+    image[480:800, 700:1300] = np.clip(np.asarray((125, 220, 156))+rng.integers(-28, 29, (320, 600, 3)), 0, 255).astype(np.uint8)
+    image[612:624, 700:1300] = 255
+    controls = course_circles(image)+[{'pixel': [905, 590], 'radiusPx': 22}]
+    cv2.circle(image, (905, 590), 22, purple, 3)
+    cv2.putText(image, '47', (832, 600), cv2.FONT_HERSHEY_SIMPLEX, 1., purple, 2, cv2.LINE_AA)  # printed to the left of its ring
+    # The numbers of a printed list, just below the album and in line with its gutter.
+    for index, number in enumerate(('31', '32', '33')):
+        cv2.putText(image, number, (130+index*60, 565), cv2.FONT_HERSHEY_SIMPLEX, 1., purple, 2, cv2.LINE_AA)
+    found = photo_regions(image)
+    assert len(found) == 6
+    completed = numbered_panels(image, found, controls)
+    assert len(completed) == 6, [p['pixelBox'] for p in completed[6:]]
+    # The same number standing alone in the corner of a picture is a card's.
+    lone = [1080, 630, 1250, 770]
+    paint_card(image, lone, (150, 120, 80), rng, '48')
+    completed = numbered_panels(image, photo_regions(image), controls)
+    assert len(completed) == 7 and overlap(lone, completed[-1]['pixelBox']) > .9
+
+
+def test_the_page_between_two_albums_in_one_column_is_not_a_gap_in_either():
+    image = np.full((1750, 800, 3), 255, np.uint8)
+    rng = np.random.default_rng(67)
+    boxes = [[80, 40+row*150, 250, 180+row*150] for row in (0, 1, 2, 8, 9, 10)]
+    for left, top, right, bottom in boxes:
+        grey = rng.integers(40, 205, (bottom-top, right-left), dtype=np.uint8)
+        image[top:bottom, left:right] = grey[:, :, None]
+    # Map printed in the column between them, starting one pitch below the upper album.
+    image[490:1230, 80:250] = np.clip(np.asarray((125, 220, 156))+rng.integers(-28, 29, (740, 170, 3)), 0, 255).astype(np.uint8)
+    known = [{'id': f'photo-{index+1}', 'pixelBox': box, 'label': None} for index, box in enumerate(boxes)]
+    assert len(fill_panel_gaps(image, known, [])) == 6
+
+
+def test_small_card_numbers_are_read_from_shades_and_one_number_stays_on_one_card(monkeypatch):
+    from dirmap import sheet
+    monkeypatch.setenv('DIRMAP_TESSERACT', 'test-shades')
+    rng = np.random.default_rng(71)
+    image, boxes = numbered_album(rng)
+    centre = lambda box: np.array([box[2]-25., box[3]-20.])
+
+    def reader(readings):
+        def read(mask, executable, output, offset=(0, 0), scale=1, psm=11, smooth=0):
+            box = next(box for box in boxes if box[0]-3 <= offset[0] <= box[2] and box[1]-3 <= offset[1] <= box[3])
+            options = readings.get(boxes.index(box), {})
+            # The cut mask holds only ink or paper; the smooth rendering has shades between.
+            found = options.get('shades' if np.any((mask > 0) & (mask < 255)) else 'mask')
+            return [{'label': found[0], 'confidence': found[1], 'center': centre(box),
+                     'box': [box[2]-45, box[3]-32, box[2]-5, box[3]-8]}] if found else []
+        return read
+
+    def labels(readings, controls=()):
+        photos = [{'id': f'photo-{index+1}', 'pixelBox': box, 'label': None, 'labelSource': 'unread'} for index, box in enumerate(boxes)]
+        monkeypatch.setattr(sheet, 'number_words', reader(readings))
+        sheet.label_photos(image, photos, controls)
+        return [photo['label'] for photo in photos]
+
+    sure = {index: {'mask': (str(31+index), 96.)} for index in range(6)}
+    assert labels(sure) == ['31', '32', '33', '34', '35', '36']
+    # Nothing read from the ragged mask, or only a doubtful number: the shades decide.
+    assert labels({**sure, 2: {'shades': ('33', 91.)}})[2] == '33'
+    assert labels({**sure, 2: {'mask': ('38', 73.), 'shades': ('33', 92.)}})[2] == '33'
+    assert labels({**sure, 2: {'mask': ('38', 73.), 'shades': ('39', 70.)}})[2] is None   # two doubtful readings that differ
+    assert labels({**sure, 2: {'mask': ('33', 73.)}})[2] == '33'                         # a lone doubtful reading stands, as before
+    # The same number on two cards: the doubtful one is taken back, two sure ones are left for the teacher.
+    assert labels({**sure, 2: {'mask': ('35', 73.)}}) == ['31', '32', None, '34', '35', '36']
+    assert labels({**sure, 2: {'mask': ('35', 93.)}}) == ['31', '32', '35', '34', '35', '36']
+    # Half a number, however clearly read, is not a number of a map whose targets all have two digits.
+    targets = [{'id': f'c{n}', 'label': str(n), 'role': 'control', 'pixel': [700.+n, 700.], 'radiusPx': 20.} for n in range(31, 37)]
+    assert labels({**sure, 2: {'mask': ('3', 96.)}})[2] == '3'
+    assert labels({**sure, 2: {'mask': ('3', 96.)}}, targets)[2] is None
+    assert labels({**sure, 2: {'mask': ('3', 96.), 'shades': ('33', 88.)}}, targets)[2] == '33'

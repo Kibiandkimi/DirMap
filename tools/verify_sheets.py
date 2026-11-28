@@ -45,9 +45,12 @@ def sheets_at_hand(extra=()):
 
 def recognise(path):
     from dirmap.images import read_map_image
+    return recognise_image(read_map_image(path)[0])
+
+
+def recognise_image(image):
     from dirmap.ocr import label_controls
     from dirmap.vision import analyze
-    image, _ = read_map_image(path)
     started = time.perf_counter()
     result = analyze(image, labeler=label_controls)
     controls, photos = result['controls'], result['sheetPhotos']
@@ -58,6 +61,9 @@ def recognise(path):
                                         and sum(o['label'] == c['label'] for o in controls) > 1}),
             'symbols': sorted([c['role'], *(round(v, 1) for v in c['pixel'])] for c in controls if c.get('role') != 'control'),
             'cards': {p['label'] or p['id']: p['pixelBox'] for p in photos},
+            # Every ring and card with what was read on it, two alike included; not part of the record.
+            'everyTarget': [[c['label'], *c['pixel']] for c in controls if c.get('role') == 'control'],
+            'everyCard': [[p['label'], *p['pixelBox']] for p in photos],
             'cardsOnTheirTarget': sorted(p['label'] for p in photos if p.get('controlId') and linked[p['controlId']] == p['label']),
             'contours': len(result['contours']), 'blockedFraction': round(float(np.mean(result['blocked'] > 0)), 4),
             'elapsedSec': round(time.perf_counter()-started, 1)}
@@ -95,8 +101,81 @@ def differences(expected, actual):
     return found
 
 
+def damaged(image):
+    """The ways a sheet reaches the workbench other than as the original file."""
+    import cv2
+    def jpeg(picture, quality):
+        return cv2.imdecode(cv2.imencode('.jpg', picture, [cv2.IMWRITE_JPEG_QUALITY, quality])[1], cv2.IMREAD_COLOR)
+    yield '缩小一半', cv2.resize(image, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA), .5, 0
+    yield 'JPEG 55', jpeg(image, 55), 1., 0
+    margin = round(max(image.shape[:2])*.1)
+    yield '四周加白边', cv2.copyMakeBorder(image, margin, margin, margin, margin, cv2.BORDER_CONSTANT, value=(255, 255, 255)), 1., margin
+    scale = 1600/max(image.shape[:2])
+    if scale < 1:
+        yield '长边 1600、JPEG 70', jpeg(cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA), 70), scale, 0
+
+
+def reading(expected, actual, scale, shift):
+    """Count what a damaged copy still gets right, by position rather than by label."""
+    def moved(values):
+        return [v*scale+shift for v in values]
+    targets = {'right': 0, 'wrong': [], 'unread': [], 'lost': []}
+    spare = list(actual['everyTarget'])
+    for label, pixel in expected['targets'].items():
+        distance, index = min(((float(np.hypot(*np.subtract(moved(pixel), ring[1:]))), index) for index, ring in enumerate(spare)),
+                              default=(np.inf, None))
+        if distance > 8:
+            targets['lost'].append(label)
+            continue
+        name = spare.pop(index)[0]
+        if name == label:
+            targets['right'] += 1
+        else:
+            targets['unread' if name.startswith('待核') else 'wrong'].append(f'{label}→{name}')
+    cards = {'right': 0, 'wrong': [], 'unread': [], 'lost': []}
+    left = list(actual['everyCard'])
+    for label, box in expected['cards'].items():
+        shared, index = max(((overlap(moved(box), card[1:]), index) for index, card in enumerate(left)), default=(0, None))
+        if shared < .8:
+            cards['lost'].append(label)
+            continue
+        name = left.pop(index)[0]
+        if name == label:
+            cards['right'] += 1
+        else:
+            cards['wrong' if name else 'unread'].append(f'{label}→{name}')
+    return {'targets': {**targets, 'notOnTheSheet': [ring[0] for ring in spare]},
+            'cards': {**cards, 'notOnTheSheet': [card[0] for card in left]}}
+
+
+def damage_report(record, at_hand, names):
+    """How much of each recorded sheet survives resizing, recompression and a margin.
+
+    Nothing is asserted: a small recompressed copy does lose numbers. The
+    counts show where, and whether a change makes them better or worse.
+    """
+    from dirmap.images import read_map_image
+    cases = []
+    for sheet in record['sheets']:
+        if (names and sheet['name'] not in names) or 'recognised' not in sheet or not sheet['recognised']['targets']:
+            continue
+        path = at_hand.get(sheet['sha256'])
+        if path is None:
+            print(sheet['name'], 'is not on this machine', flush=True)
+            continue
+        image = read_map_image(path)[0]
+        for name, picture, scale, shift in damaged(image):
+            actual = recognise_image(picture)
+            counts = reading(sheet['recognised'], actual, scale, shift)
+            cases.append({'sheet': sheet['name'], 'damage': name, 'workingSize': actual['workingSize'], **counts})
+            print(sheet['name'], '|', name, '| 目标', {k: v if k == 'right' else len(v) for k, v in counts['targets'].items()},
+                  '| 参考照片', {k: v if k == 'right' else len(v) for k, v in counts['cards'].items()}, flush=True)
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--damage', action='store_true', help='Instead of comparing the originals, report how each sheet reads after resizing, recompression and an added margin')
     parser.add_argument('--record', action='store_true', help='Rewrite the record from the current output, after checking it against the sheets')
     parser.add_argument('--name', action='append', help='Only this sheet of the record (repeatable); with --record, also the name of a new sheet')
     parser.add_argument('--add', type=Path, help='With --record and one --name: a sheet not yet in the record')
@@ -114,6 +193,12 @@ def main():
             record['sheets'].append({'name': args.name[0], 'sha256': digest})
     report = {'checkedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'scope': __doc__,
               'implementationSignature': implementation_signature(), 'cases': []}
+    if args.damage:
+        report.update(scope=damage_report.__doc__, cases=damage_report(record, at_hand, args.name))
+        output = args.output.with_name('recognition-sheets-damaged.json') if args.output.name == 'recognition-sheets.json' else args.output
+        output.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n')
+        print(output, flush=True)
+        return
     for sheet in record['sheets']:
         if args.name and sheet['name'] not in args.name:
             continue
@@ -124,6 +209,7 @@ def main():
             continue
         actual = recognise(path)
         elapsed = actual.pop('elapsedSec')
+        del actual['everyTarget'], actual['everyCard']
         changed = [] if args.record or 'recognised' not in sheet else differences(sheet['recognised'], actual)
         if args.record:
             sheet['recognised'] = actual

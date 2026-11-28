@@ -250,7 +250,7 @@ def refresh_ocr(asset_id):
         raise ValueError('原图已改变，请重新识别整图')
     before = copy.deepcopy(state)
     masks = colour_masks(cartographic_image(read_image(asset['path'], (state['width'], state['height'])), state.get('sheetPhotos', [])))
-    state['statistics']['ocr'] = label_controls(masks['purple'], state['controls'], masks['course_text'])
+    state['statistics']['ocr'] = label_controls(masks['purple'], state['controls'], masks['course_text'], masks['course_shades'])
     link_photos(state.get('sheetPhotos', []), state['controls'])
     if state == before:
         return state

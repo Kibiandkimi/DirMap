@@ -208,6 +208,11 @@ def photo_regions(image):
         for bx, by, bw, bh in split(box):
             if not .55 < bw/bh < 2.6 or bw*bh > small.shape[0]*small.shape[1]*.09:
                 continue
+            # Cutting a large component along its gutters also leaves pieces
+            # that are paper with lettering on it. On a compressed copy the
+            # fringes of that lettering are as varied as a photograph.
+            if separator[by:by+bh, bx:bx+bw].mean() > .65:
+                continue
             texture = _texture(small[by:by+bh, bx:bx+bw])
             if texture < 1.3:
                 continue
@@ -335,6 +340,13 @@ def fill_panel_gaps(image, photos, controls=()):
                         following = position+sign*pitch
                         if following <= positions[0]+size[axis]*.4 or following >= positions[-1]-size[axis]*.4:
                             continue
+                        # A gap is one or two missing cards in a row. The stretch
+                        # of page between two albums that happen to share a
+                        # column is not a gap, however regular their pitch, and
+                        # it is usually map.
+                        beyond = (positions-following)*sign
+                        if beyond[beyond > size[axis]*.4].min(initial=np.inf) > pitch*2.2:
+                            continue
                         start = np.median(family[:, :2], axis=0); start[axis] = following
                         proposals.append(np.rint(np.r_[start, start+size]).astype(int))
         added = 0
@@ -358,7 +370,10 @@ def fill_panel_gaps(image, photos, controls=()):
                    and y0-c['radiusPx']*factor*1.2 <= c['pixel'][1]*factor <= y1+c['radiusPx']*factor*1.2 for c in controls):
                 continue
             crop = small[y0:y1, x0:x1].copy(); crop[purple[y0:y1, x0:x1]] = 255
-            if _texture(crop) < 1.3:
+            # Compression noise alone lifts the texture of blank paper beside a
+            # sliver of map over the line; a card is filled with its picture.
+            printed = ((hsv[y0:y1, x0:x1, 2] < 248) | (hsv[y0:y1, x0:x1, 1] > 20)) & ~purple[y0:y1, x0:x1]
+            if _texture(crop) < 1.3 or printed.mean() < .4:
                 continue
             identifier = 1
             while any(p['id'] == f'photo-{identifier}' for p in photos):
@@ -485,9 +500,36 @@ def numbered_panels(image, photos, controls, wanted=None):
     uniform = len(examples) >= 4 and bool(np.all(np.mean(np.abs(sizes/[panel_w, panel_h]-1) <= .03, axis=0) >= .8))
     claimed = [np.array(c['labelPixelBox'])*factor for c in controls if c.get('labelPixelBox')] if wanted is not None else []
     wanted = set(wanted or ())
-    for group in groups:
+    # A card's number stands alone in its corner. The number of a target is
+    # printed beside its ring, and each ring has one: the nearest within the
+    # reach its number is read at. Left in, such a number proposes a card on
+    # the map that blanks out both the map and the number.
+    centres = np.array([(group[:2]+group[2:])/2 for group in groups]).reshape(-1, 2)
+    pairs = sorted((float(np.hypot(*(centre-np.asarray(control['pixel'])*factor))), ring, index)
+                   for ring, control in enumerate(controls) for index, centre in enumerate(centres))
+    rings, beside_ring = set(), set()
+    for distance, ring, index in pairs:
+        if distance <= controls[ring]['radiusPx']*factor*4.8 and ring not in rings and index not in beside_ring:
+            rings.add(ring); beside_ring.add(index)
+    lettering = [part[:4] for part in stats[1:] if typical*.6 <= part[3] <= typical*1.8]
+
+    def in_a_line(group):
+        # A number in a list or a telephone number has more lettering beside it.
+        left, top, right, bottom = group
+        height = bottom-top
+        for x, y, w, h in lettering:
+            if (x >= left-1 and x+w <= right+1 and y >= top-1 and y+h <= bottom+1) or abs(y+h/2-(top+bottom)/2) > height*.5:
+                continue  # one of its own digits, or on another line
+            gap = left-(x+w) if x+w/2 < (left+right)/2 else x-right
+            if -height*.2 <= gap <= height*1.5:
+                return True
+        return False
+
+    for index, group in enumerate(groups):
         middle = (group[:2]+group[2:])/2
         if any(np.all(middle >= box[:2]) and np.all(middle <= box[2:]) for box in boxes):
+            continue
+        if index in beside_ring or in_a_line(group):
             continue
         if any(np.all(middle >= box[:2]-2) and np.all(middle <= box[2:]+2) for box in claimed):
             continue  # the number printed beside a target on the map
@@ -543,10 +585,13 @@ def numbered_panels(image, photos, controls, wanted=None):
         x0, y0, x1, y1 = fitted
         if not (.65*w < x1-x0 < 1.35*w and .65*h < y1-y0 < 1.35*h):
             continue
-        # Ordinary map labels sit just beyond their circles; include that
-        # margin when excluding crops, so a label cannot erase its own map.
-        if any(x0-c['radiusPx']*factor*1.2 <= c['pixel'][0]*factor <= x1+c['radiusPx']*factor*1.2 and
-               y0-c['radiusPx']*factor*1.2 <= c['pixel'][1]*factor <= y1+c['radiusPx']*factor*1.2 for c in controls):
+        # A card does not cover a course ring. The numbers beside the rings
+        # were set aside above, so only half a ring of margin is kept: a
+        # target can stand right at the corner of a card printed against the
+        # map, and a wider margin lost that card whenever its edge was fitted
+        # a few pixels out.
+        if any(x0-c['radiusPx']*factor*.5 <= c['pixel'][0]*factor <= x1+c['radiusPx']*factor*.5 and
+               y0-c['radiusPx']*factor*.5 <= c['pixel'][1]*factor <= y1+c['radiusPx']*factor*.5 for c in controls):
             continue
         # Large printed instructions and a coloured page banner can look
         # textured too. Course typography is not photographic evidence.
@@ -604,6 +649,15 @@ def label_photos(image, photos, controls=()):
     normal = [c for c in controls if c.get('role', 'control') == 'control']
     known = {c.get('label') for c in normal}
     known = known if len(known) == len(normal) and len(normal) >= 3 and all(isinstance(s, str) and s.isdigit() for s in known) else None
+    # A reading shorter than every number on the map is a piece of one: "3"
+    # where the cards run from 31 to 62 is a 33 or a 35 that lost a digit.
+    # This holds however many of the map's own numbers are still unread.
+    numbers = [c['label'] for c in normal if isinstance(c.get('label'), str) and c['label'].isdigit()]
+    shortest = min(map(len, numbers)) if len(numbers) >= 3 else 1
+
+    def plausible(words):
+        words = [word for word in words if len(word['label']) >= shortest]
+        return [word for word in words if word['label'] in known or word['confidence'] >= 90] if known else words
     pending, examples = [], {}
     with tempfile.TemporaryDirectory(prefix='dirmap-photo-ocr-') as temporary:
         output = Path(temporary)/'number.png'
@@ -632,25 +686,36 @@ def label_photos(image, photos, controls=()):
             count, components, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
             keep = np.array([False]+[s[2] >= max(2, h*.025) and h*.07 <= s[3] <= h*.32 and s[4] >= h*.15 for s in stats[1:]])
             ink = keep[components].astype(np.uint8)*255
-            words = number_words(ink, executable, output, (left, top), scale=max(1, 180/max(1, ink.shape[1])))
-            if known:
-                words = [word for word in words if word['label'] in known or word['confidence'] >= 90]
+            words = plausible(number_words(ink, executable, output, (left, top), scale=max(1, 180/max(1, ink.shape[1]))))
             if not words:
                 ys, xs = np.nonzero(ink)
                 if not len(xs):
                     continue
                 xa, xb, ya, yb = xs.min(), xs.max()+1, ys.min(), ys.max()+1
-                words = number_words(ink[ya:yb, xa:xb], executable, output, (left+xa, top+ya),
-                                     scale=max(1, 48/(yb-ya)), psm=7)
-                if known:
-                    words = [word for word in words if word['label'] in known or word['confidence'] >= 90]
+                words = plausible(number_words(ink[ya:yb, xa:xb], executable, output, (left+xa, top+ya),
+                                               scale=max(1, 48/(yb-ya)), psm=7))
             if not words and photo.get('numberPixelBox'):
                 # Hue can shift along a thin, translucent serif over a photo.
                 # Its measured text box permits a wider colour retry without
                 # collecting similarly coloured decoration elsewhere.
-                words = number_words(broad, executable, output, (left, top), scale=1.5, psm=7)
-                if known:
-                    words = [word for word in words if word['label'] in known or word['confidence'] >= 90]
+                words = plausible(number_words(broad, executable, output, (left, top), scale=1.5, psm=7))
+            if not any(word['confidence'] >= 85 for word in words) and ink.any():
+                # On a small or heavily compressed copy the digits are some
+                # twenty pixels tall. Cut to a mask they come out ragged and
+                # read as nothing, or as another number at low confidence. The
+                # same pixels as shades of ink, enlarged and smoothed, still
+                # show the strokes a person reads without effort.
+                ys, xs = np.nonzero(ink)
+                xa, xb = max(0, xs.min()-4), xs.max()+5
+                ya, yb = max(0, ys.min()-4), ys.max()+5
+                shades = np.clip((np.minimum(r-g, b-g)[ya:yb, xa:xb]-12)*(255/70), 0, 255).astype(np.uint8)
+                smooth = plausible(number_words(shades, executable, output, (left+xa, top+ya),
+                                                scale=72/max(1, ys.max()+1-ys.min()), psm=7, smooth=1.2))
+                if smooth and words and not {word['label'] for word in smooth} & {word['label'] for word in words}:
+                    # Two uncertain readings that differ: only a sure one stands.
+                    words = [word for word in smooth if word['confidence'] >= 85]
+                elif smooth and not words:
+                    words = smooth
             words = [p for p in words if x0 <= p['center'][0] <= x1 and y0 <= p['center'][1] <= y1+h*.08]
             labels = {p['label'] for p in words}
             if len(labels) == 1:
@@ -676,8 +741,20 @@ def label_photos(image, photos, controls=()):
             if scores[0][0] < .86 or scores[0][0]-scores[1][0] < .08:
                 break
             confidence.append(scores[0][0]); digits.append(scores[0][1])
-        if len(digits) == len(glyphs) and digits[0] != '0':
+        if len(digits) == len(glyphs) >= shortest and digits[0] != '0':
             photo.update(label=''.join(digits), labelSource='sheet_glyphs', labelConfidence=round(min(confidence), 3))
+    # A number is printed on one card. Where two cards read alike, the less
+    # certain reading is the mistaken one; unread, it is at least not shown
+    # to a student as the photograph of another target.
+    read = {}
+    for photo in photos:
+        if photo.get('label') and photo.get('labelSource') in ('tesseract', 'sheet_glyphs'):
+            read.setdefault(photo['label'], []).append(photo)
+    for same in read.values():
+        for photo in sorted(same, key=lambda photo: -photo.get('labelConfidence', 0))[1:]:
+            if photo.get('labelConfidence', 0) < .85:
+                photo.update(label=None, labelSource='unread')
+                photo.pop('labelConfidence', None)
 
 
 def label_last_photo(photos, controls):

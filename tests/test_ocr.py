@@ -61,3 +61,53 @@ def test_low_resolution_sheet_numbers_are_recovered_from_fresh_detections():
     ocr = label_controls(result['masks']['purple'], result['controls'], result['masks']['course_text'])
     assert ocr['recognized'] == 6 and ocr['preserved'] == 0
     assert sorted(c['label'] for c in result['controls'] if c['role'] == 'control') == [str(i) for i in range(31, 37)]
+
+
+def test_two_targets_given_one_number_are_parted_by_a_second_reading_of_the_same_digits(monkeypatch):
+    monkeypatch.setenv('DIRMAP_TESSERACT', 'test-two-readings')
+    saturated, broad = np.zeros((300, 600), np.uint8), np.zeros((300, 600), np.uint8)
+    for x in (100, 400):
+        cv2.circle(saturated, (x, 150), 22, 255, 3); cv2.circle(broad, (x, 150), 22, 255, 3)
+    broad[10:14, 10:14] = 255  # the two masks differ, so both are read
+
+    def word(label, confidence, x):
+        return {'label': label, 'confidence': confidence, 'box': [x+26, 110, x+60, 135], 'center': np.array([x+43., 122.5])}
+
+    def read(mask, *args, **kwargs):
+        if mask.shape != saturated.shape:
+            return []
+        # Compression fringes turn the first target's 5 into a 6 in the broad ink only.
+        return [word('61', 93., 100), word('61', 97., 400)] if mask[10, 10] else [word('51', 88., 100), word('61', 96., 400)]
+    monkeypatch.setattr(ocr_module, 'number_words', read)
+    controls = [{'id': name, 'pixel': [x, 150], 'radiusPx': 22, 'label': '待核', 'labelSource': 'unread', 'state': 'candidate',
+                 'role': 'control'} for name, x in (('a', 100), ('b', 400))]
+    label_controls(broad, controls, saturated)
+    assert [c['label'] for c in controls] == ['51', '61']
+    assert not any(c.get('labelAmbiguous') for c in controls)
+    # With nothing else read for either target the collision stays, flagged for the teacher.
+    monkeypatch.setattr(ocr_module, 'number_words', lambda mask, *a, **k: [word('61', 93., 100), word('61', 97., 400)] if mask.shape == saturated.shape else [])
+    for control in controls:
+        control.update(label='待核', labelSource='unread')
+    label_controls(broad, controls, saturated)
+    assert [c['label'] for c in controls] == ['61', '61'] and all(c['labelAmbiguous'] for c in controls)
+
+
+def test_a_neighbours_sure_number_does_not_stand_in_for_a_second_look_at_this_target(monkeypatch):
+    monkeypatch.setenv('DIRMAP_TESSERACT', 'test-neighbour')
+    mask = np.zeros((300, 400), np.uint8)
+    cv2.circle(mask, (150, 120), 20, 255, 3); cv2.circle(mask, (150, 205), 20, 255, 3)
+    cv2.putText(mask, '40', (105, 95), cv2.FONT_HERSHEY_SIMPLEX, .7, 255, 2)   # up and left of the first ring
+    cv2.putText(mask, '32', (112, 180), cv2.FONT_HERSHEY_SIMPLEX, .7, 255, 2)  # the second ring's, within reach of the first
+
+    def read(crop, executable, output, offset=(0, 0), scale=1, psm=11, smooth=0):
+        if crop.shape == mask.shape:   # the pass over the whole sheet reads only the lower number
+            return [{'label': '32', 'confidence': 96., 'box': [112, 163, 140, 181], 'center': np.array([126., 172.])}]
+        x, y = offset
+        if x <= 105 and y <= 80 and x+crop.shape[1] >= 133 and y+crop.shape[0] >= 96:
+            return [{'label': '40', 'confidence': 93., 'box': [105, 78, 133, 96], 'center': np.array([119., 87.])}]
+        return []
+    monkeypatch.setattr(ocr_module, 'number_words', read)
+    controls = [{'id': name, 'pixel': [150, y], 'radiusPx': 20, 'label': '待核', 'labelSource': 'unread', 'state': 'candidate',
+                 'role': 'control'} for name, y in (('upper', 120), ('lower', 205))]
+    label_controls(mask, controls)
+    assert [c['label'] for c in controls] == ['40', '32']

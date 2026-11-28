@@ -15,11 +15,13 @@ import numpy as np
 from .symbols import course_ink_mask
 
 
-def number_words(mask, executable, output, offset=(0, 0), scale=1, psm=11):
+def number_words(mask, executable, output, offset=(0, 0), scale=1, psm=11, smooth=0):
     border = 16
     crop = cv2.copyMakeBorder(255-mask, border, border, border, border, cv2.BORDER_CONSTANT, value=255)
     if scale != 1:
         crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    if smooth:
+        crop = cv2.GaussianBlur(crop, (0, 0), smooth)
     cv2.imwrite(str(output), crop)
     try:
         process = subprocess.run([executable, str(output), 'stdout', '--psm', str(psm),
@@ -44,7 +46,7 @@ def number_words(mask, executable, output, offset=(0, 0), scale=1, psm=11):
         words.append({'label': label.group(1), 'confidence': confidence, 'center': center, 'box': box})
     return words
 
-def label_controls(purple, controls, text_ink=None):
+def label_controls(purple, controls, text_ink=None, shades=None):
     executable = os.environ.get('DIRMAP_TESSERACT') or shutil.which('tesseract')
     if not executable or not controls:
         return {'available': bool(executable), 'recognized': 0, 'method': 'tesseract_global_and_digit_crops'}
@@ -103,6 +105,8 @@ def label_controls(purple, controls, text_ink=None):
             rows.sort(key=lambda b: np.linalg.norm(np.array([(b[0]+b[2])/2, (b[1]+b[3])/2])-point))
             return rows[:8]
 
+        readings = {}
+        normal = [c for c in controls if c.get('role', 'control') == 'control']
         global_words = recognize(clean)
         if not np.array_equal(clean, broad_clean):
             global_words += recognize(broad_clean)
@@ -111,7 +115,15 @@ def label_controls(purple, controls, text_ink=None):
                 continue
             point, radius = np.asarray(control['pixel']), control['radiusPx']
             words = global_words.copy()
-            nearby = [word for word in words if np.linalg.norm(word['center']-point) < radius*4.8]
+
+            def own(word):
+                # Within reach of this ring and nearer to it than to any other.
+                # The sure number of a neighbouring target is not a reading
+                # of this one: counting it left this target's own number,
+                # where the first pass missed it, without a second look.
+                return (np.linalg.norm(word['center']-point) < radius*4.8 and
+                        min(normal, key=lambda c: np.linalg.norm(word['center']-c['pixel'])/c['radiusPx'])['id'] == control['id'])
+            nearby = [word for word in words if own(word)]
             # A confident single digit can still be only the visible end of
             # a number. If separate, aligned glyph ink extends its box, read
             # that complete row before trusting the fragment. Removing just
@@ -155,14 +167,20 @@ def label_controls(purple, controls, text_ink=None):
                         words += recognize(opened, (x0, y0), scale=4, psm=11)
                     for left, top, right, bottom in glyph_rows(mask, point, radius):
                         words += recognize(mask[top:bottom, left:right], (left, top), scale=max(2, 48/(bottom-top)), psm=7)
+                if shades is not None and not any(word['confidence'] > 90 and own(word) for word in words):
+                    # Digits some sixteen pixels tall on a recompressed copy
+                    # are ragged once cut to a mask. Their shades of ink,
+                    # enlarged and smoothed, keep the strokes: read the rows
+                    # of glyphs nearest this ring from those instead.
+                    for mask in (strokes_removed, broad_strokes_removed):
+                        for left, top, right, bottom in glyph_rows(mask, point, radius)[:3]:
+                            left, top = max(0, left-3), max(0, top-3)
+                            words += number_words(shades[top:bottom+3, left:right+3], executable, output, (left, top),
+                                                  scale=64/max(1, bottom-top-3), psm=7, smooth=1.2)
             options = []
             for word in words:
                 dist = np.linalg.norm(word['center']-point)
-                if dist > radius*4.8:
-                    continue
-                closest = min((c for c in controls if c.get('role', 'control') == 'control'),
-                              key=lambda c: np.linalg.norm(word['center']-c['pixel'])/c['radiusPx'])
-                if closest['id'] != control['id']:
+                if dist > radius*4.8 or not own(word):
                     continue
                 score = (100-word['confidence'])/8+dist/max(1, radius)
                 options.append((score, word['label'], word['confidence'], word['box']))
@@ -172,6 +190,24 @@ def label_controls(purple, controls, text_ink=None):
             if options:
                 _, label, confidence, box = min(options)
                 control.update(label=label, labelSource='tesseract', labelConfidence=round(confidence/100, 3), labelPixelBox=box)
+                readings[control['id']] = options
+    # A number is printed once on a map. Compression can make the broad ink
+    # of a 5 read as a 6 with more confidence than the clean reading: where
+    # two targets end up with one number, a target whose own digits were also
+    # read as a number no target has takes that reading. The less certain
+    # target goes first, and a number only one target claims is never moved.
+    taken = {c['label'] for c in controls}
+    for control in sorted((c for c in controls if c['id'] in readings), key=lambda c: c['labelConfidence']):
+        label, place = control['label'], control['labelPixelBox']
+        if sum(c['label'] == label for c in controls) < 2:
+            continue
+        spare = [option for option in readings[control['id']] if option[1] not in taken
+                 and min(place[2], option[3][2])-max(place[0], option[3][0]) > .5*(place[2]-place[0])
+                 and min(place[3], option[3][3])-max(place[1], option[3][1]) > .5*(place[3]-place[1])]
+        if spare:
+            _, label, confidence, box = min(spare)
+            control.update(label=label, labelConfidence=round(confidence/100, 3), labelPixelBox=box)
+            taken.add(label)
     counts = {}
     for c in controls:
         counts[c['label']] = counts.get(c['label'], 0)+1

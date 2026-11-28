@@ -52,9 +52,12 @@ def colour_masks(image):
     olive = ((h >= 22) & (h <= 39) & (s > 62) & (v < 216) & (v > 90)).astype(np.uint8)*255
     ink_threshold = max(45., float(np.percentile(s[purple > 0], 90))*.55) if np.any(purple) else 100.
     course_ink = purple & ((s >= ink_threshold).astype(np.uint8)*255)
+    # How strongly each pixel is course ink, for reading small numbers: on a
+    # recompressed copy the cut masks above leave ragged digits.
+    course_shades = np.clip((np.minimum(r-g, b-g)-12)*(255/70), 0, 255).astype(np.uint8)
     return dict(purple=purple, water=water, building=building, green=green,
                 dark_green=dark_green, black=black, olive=olive,
-                course_ink=course_ink,
+                course_ink=course_ink, course_shades=course_shades,
                 course_text=cv2.bitwise_and(purple, (s >= 100).astype(np.uint8)*255))
 
 
@@ -658,7 +661,8 @@ def numbered_rings(outside, controls, photos, masks, labeler):
         x0, y0 = np.maximum(0, np.floor(np.array(ring['pixel'])-ring['radiusPx']*5.5).astype(int))
         x1, y1 = np.minimum([width, height], np.ceil(np.array(ring['pixel'])+ring['radiusPx']*5.5).astype(int))
         local = {**ring, 'role': 'control', 'pixel': [ring['pixel'][0]-x0, ring['pixel'][1]-y0]}
-        labeler(masks['purple'][y0:y1, x0:x1], [local], masks['course_text'][y0:y1, x0:x1])
+        labeler(masks['purple'][y0:y1, x0:x1], [local], masks['course_text'][y0:y1, x0:x1],
+                *([masks['course_shades'][y0:y1, x0:x1]] if 'course_shades' in masks else []))
         label = local.get('label')
         if local.get('labelSource') != 'tesseract' or not label.isdigit() or label in known:
             continue
@@ -701,6 +705,29 @@ def purple_restrictions(purple, controls, annotations=None):
     return result
 
 
+def cells_on_the_map(image, photos, controls):
+    """Album cells inferred from the layout that turn out to hold a course ring.
+
+    The album is laid out before any ring is looked for, and a cell that only
+    the rows and columns of other cards predict can fall on the map: on a
+    recompressed copy one did, and the two targets under it were blanked out
+    with it. No card has a course ring printed on it. A ring of the sheet's
+    own size inside such a cell says the cell is map.
+    """
+    radii = [c['radiusPx'] for c in controls]
+    if len(radii) < 3:
+        return []
+    radius, mistaken = float(np.median(radii)), []
+    for photo in photos:
+        if not photo.get('layoutRecovered'):
+            continue
+        x0, y0, x1, y1 = photo['pixelBox']
+        crop = image[max(0, y0):y1, max(0, x0):x1]
+        if any(.88*radius <= ring['radiusPx'] <= 1.12*radius for ring in detect_controls(colour_masks(crop)['course_ink'], crop)):
+            mistaken.append(photo)
+    return mistaken
+
+
 def analyze(image, labeler=None):
     original = image
     photos = photo_regions(image)
@@ -708,6 +735,15 @@ def analyze(image, labeler=None):
     masks = colour_masks(image)
     height, width = image.shape[:2]
     controls = detect_controls(masks['course_ink'], image)
+    mistaken = cells_on_the_map(original, photos, controls)
+    if mistaken:
+        photos = [photo for photo in photos if not any(photo is other for other in mistaken)]
+        for index, photo in enumerate(photos):
+            photo['id'] = f'photo-{index+1}'
+        del masks
+        image = cartographic_image(original, photos)
+        masks = colour_masks(image)
+        controls = detect_controls(masks['course_ink'], image)
     initial_count = len(photos)
     photos = numbered_panels(original, photos, controls)
     photos = fill_panel_gaps(original, photos, controls)
@@ -719,7 +755,7 @@ def analyze(image, labeler=None):
     if len(photos) >= 3:
         controls, outside = rings_on_map(image, controls)
     classify_course_symbols(masks['course_ink'], controls)
-    ocr = labeler(masks['purple'], controls, masks['course_text']) if labeler else None
+    ocr = labeler(masks['purple'], controls, masks['course_text'], masks['course_shades']) if labeler else None
     if labeler:
         label_photos(original, photos, controls)
         readmitted = numbered_rings(outside, controls, photos, masks, labeler) if outside else []
@@ -749,7 +785,7 @@ def analyze(image, labeler=None):
     restrictions = purple_restrictions(masks['purple'], controls, annotations)
     recovered, hidden, continued_barriers = restore(image, masks['purple'], annotations, restrictions, masks['black'], controls)
     terrain_masks = colour_masks(recovered)
-    for kind in ('purple', 'course_ink', 'course_text'):
+    for kind in ('purple', 'course_ink', 'course_text', 'course_shades'):
         del terrain_masks[kind]  # course ink was separated above
     lower_stripes, lower_area, lower_features = lower_level_hatching(recovered, controls)
     # Only traversal changes. Registration keeps the full building outline,

@@ -207,3 +207,23 @@ def test_a_sheet_with_reference_cards_keeps_its_targets_in_the_grey_town():
     found = sorted(tuple(int(round(v)) for v in c['pixel']) for c in result['controls'])
     assert len(found) == len(park+town)
     assert all(min(np.hypot(x-px, y-py) for px, py in found) < 3 for x, y in park+town)
+
+
+def test_an_album_cell_inferred_from_the_layout_is_map_when_a_course_ring_lies_in_it():
+    from dirmap.vision import cells_on_the_map
+    image = np.full((700, 1100, 3), 255, np.uint8)
+    rng = np.random.default_rng(13)
+    purple = (190, 35, 165)
+    boxes = {'map': [60, 60, 260, 220], 'card': [300, 60, 500, 220], 'found': [540, 60, 740, 220]}
+    for name, (x0, y0, x1, y1) in boxes.items():
+        tone = (125, 220, 156) if name == 'map' else (150, 120, 80)
+        image[y0:y1, x0:x1] = np.clip(np.asarray(tone)+rng.integers(-28, 29, (y1-y0, x1-x0, 3)), 0, 255).astype(np.uint8)
+    cv2.circle(image, (160, 140), 20, purple, 3, cv2.LINE_AA)   # a target on the stretch of map
+    cv2.circle(image, (640, 140), 20, purple, 3, cv2.LINE_AA)   # a ring inside a card found as a picture: not this rule's business
+    cv2.putText(image, '38', (440, 205), cv2.FONT_HERSHEY_SIMPLEX, 1., purple, 2, cv2.LINE_AA)  # the loops of an 8 are no course ring
+    controls = [{'pixel': [float(x), 500.], 'radiusPx': 20.} for x in (200, 500, 800)]
+    photos = [{'id': 'photo-1', 'pixelBox': boxes['map'], 'layoutRecovered': True},
+              {'id': 'photo-2', 'pixelBox': boxes['card'], 'layoutRecovered': True},
+              {'id': 'photo-3', 'pixelBox': boxes['found'], 'layoutRecovered': False}]
+    assert [photo['id'] for photo in cells_on_the_map(image, photos, controls)] == ['photo-1']
+    assert cells_on_the_map(image, photos, controls[:2]) == []  # too few rings to know this sheet's ring size

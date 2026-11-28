@@ -27,7 +27,7 @@ def check(image, name, labels, expected_positions=None, start_position=None, tol
     masks = colour_masks(image)
     controls = detect_controls(masks['course_ink'], image)
     classify_course_symbols(masks['course_ink'], controls)
-    ocr = label_controls(masks['purple'], controls, masks['course_text'])
+    ocr = label_controls(masks['purple'], controls, masks['course_text'], masks['course_shades'])
     normal = [c for c in controls if c['role'] == 'control']
     actual = Counter(c['label'] for c in normal)
     roles = Counter(c['role'] for c in controls)
