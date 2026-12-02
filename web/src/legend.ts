@@ -12,10 +12,15 @@ export const LEGEND_MIN = .5, LEGEND_MAX = 10;
 const escape = (text: string) => text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 const round = (value: number) => Math.round(value * 100) / 100;
 
-/** The rules a request carries: valid, in a fixed order, without values equal to the map's own. */
-export function cleanLegendRules(rules: unknown, table?: LegendTable | null): LegendRule[] {
+/** The coefficient a plan uses for a class when the teacher sets nothing. */
+export function baselineFactor(row: Pick<LegendClass, 'defaultFactor' | 'learned'>, useLearned = true): number {
+  return useLearned && row.learned?.status === 'validated' && row.learned.factor != null ? row.learned.factor : row.defaultFactor ?? 1;
+}
+
+/** The rules a request carries: valid, in a fixed order, without values the plan would use anyway. */
+export function cleanLegendRules(rules: unknown, table?: LegendTable | null, useLearned = true): LegendRule[] {
   if (!Array.isArray(rules)) return [];
-  const defaults = { ...DEFAULTS, ...Object.fromEntries((table?.classes ?? []).filter(c => c.adjustable && c.defaultFactor != null).map(c => [c.id, c.defaultFactor!])) };
+  const defaults = { ...DEFAULTS, ...Object.fromEntries((table?.classes ?? []).filter(c => c.adjustable).map(c => [c.id, baselineFactor(c, useLearned)])) };
   const chosen = new Map<string, LegendRule>();
   for (const rule of rules as LegendRule[]) {
     if (!rule || typeof rule.classId !== 'string' || !(rule.classId in LEGEND_LABELS) || chosen.has(rule.classId)) continue;
@@ -37,12 +42,24 @@ export function closedLegendText(rules: LegendRule[] | undefined): string {
 }
 
 /** One row's rule after the teacher changed its number or its checkbox. */
-export function changedRule(row: Pick<LegendClass, 'id' | 'defaultFactor'>, text: string, forbidden: boolean): LegendRule | null | 'invalid' {
+export function changedRule(row: Pick<LegendClass, 'id' | 'defaultFactor' | 'learned'>, text: string, forbidden: boolean, useLearned = true): LegendRule | null | 'invalid' {
   if (forbidden) return { classId: row.id, forbidden: true };
   if (text.trim() === '') return null;
   const factor = round(Number(text));
   if (!Number.isFinite(factor) || factor < LEGEND_MIN || factor > LEGEND_MAX) return 'invalid';
-  return factor === row.defaultFactor ? null : { classId: row.id, factor };
+  return factor === baselineFactor(row, useLearned) ? null : { classId: row.id, factor };
+}
+
+/** What the recordings say about a class, in a few words under its name. */
+export function learnedNote(row: Pick<LegendClass, 'defaultFactor' | 'learned'>, useLearned = true): string {
+  const learned = row.learned;
+  if (!learned) return '';
+  const evidence = `${learned.tracks} 条轨迹、${learned.windows} 段`;
+  if (learned.status === 'validated') return useLearned ? `按轨迹学习 ×${learned.factor}（${evidence}，留出检验优于地图的 ×${learned.defaultFactor}）`
+    : `轨迹学习为 ×${learned.factor}（${evidence}）；已关闭“从轨迹学习耗时”，按地图 ×${learned.defaultFactor}`;
+  if (learned.status === 'confirms_map') return `轨迹与地图系数一致（${evidence}）`;
+  if (learned.status === 'not_validated') return `轨迹结果未通过留出检验，沿用地图系数（${evidence}）`;
+  return learned.windows ? `轨迹尚不足以学习（${evidence}，至少需 3 条独立轨迹）` : '';
 }
 
 function share(row: LegendClass) {
@@ -55,15 +72,16 @@ export function legendSummary(rules: LegendRule[]): string {
   return rules.length ? `已调整 ${rules.length} 项` : '按地图默认';
 }
 
-export function legendSettingsHtml(table: LegendTable | null, rules: LegendRule[], message = ''): string {
+export function legendSettingsHtml(table: LegendTable | null, rules: LegendRule[], message = '', useLearned = true): string {
   if (!table) return `<p class="muted compact">${escape(message || '识别并配准地图后，可在这里调整各类地面的通行系数。')}</p>`;
   const chosen = new Map(rules.map(rule => [rule.classId, rule]));
   const present = table.classes.filter(row => row.adjustable && (row.pixels > 0 || chosen.has(row.id)));
   const fixed = table.classes.filter(row => !row.adjustable && row.pixels > 0);
   const rows = present.map(row => {
     const rule = chosen.get(row.id);
-    const factor = rule?.factor ?? row.defaultFactor ?? 1;
-    const learned = row.learned ? `<button type="button" class="text-button" data-legend-learned="${escape(row.id)}" data-factor="${row.learned.factor}" title="${escape(row.learned.note)}">轨迹建议 ×${row.learned.factor}</button>` : '';
+    const factor = rule?.factor ?? baselineFactor(row, useLearned);
+    const note = learnedNote(row, useLearned);
+    const learned = note ? `<small class="legend-learned">${escape(note)}</small>` : '';
     return `<div class="legend-row${rule ? ' changed' : ''}${rule?.forbidden ? ' closed' : ''}" data-legend-class="${escape(row.id)}">
       <i class="legend-swatch" style="background:${escape(row.color)}"></i>
       <span class="legend-name">${escape(row.label)}<small>${escape([row.symbol, share(row)].filter(Boolean).join(' · '))}</small>${learned}</span>
@@ -82,19 +100,19 @@ export function legendSettingsHtml(table: LegendTable | null, rules: LegendRule[
  * Draw the table into `container` and report every change of the rules.
  * `onChange` receives the complete, cleaned rule list.
  */
-export function bindLegendSettings(container: HTMLElement, table: LegendTable | null, rules: LegendRule[], onChange: (rules: LegendRule[]) => void, message = '') {
-  let current = cleanLegendRules(rules, table);
+export function bindLegendSettings(container: HTMLElement, table: LegendTable | null, rules: LegendRule[], onChange: (rules: LegendRule[]) => void, message = '', useLearned = true) {
+  let current = cleanLegendRules(rules, table, useLearned);
   const draw = () => {
-    container.innerHTML = legendSettingsHtml(table, current, message);
+    container.innerHTML = legendSettingsHtml(table, current, message, useLearned);
     if (!table) return;
     const update = (row: HTMLElement) => {
       const info = table.classes.find(item => item.id === row.dataset.legendClass)!;
       const input = row.querySelector<HTMLInputElement>('input[type=number]')!, box = row.querySelector<HTMLInputElement>('input[type=checkbox]')!;
-      const next = changedRule(info, input.value, box.checked);
+      const next = changedRule(info, input.value, box.checked, useLearned);
       const error = container.querySelector<HTMLElement>('#legend-error')!;
       if (next === 'invalid') { error.textContent = `通行系数须在 ${table.minFactor}–${table.maxFactor} 之间`; input.setAttribute('aria-invalid', 'true'); return false; }
       error.textContent = ''; input.removeAttribute('aria-invalid');
-      current = cleanLegendRules([...current.filter(rule => rule.classId !== info.id), ...(next ? [next] : [])], table);
+      current = cleanLegendRules([...current.filter(rule => rule.classId !== info.id), ...(next ? [next] : [])], table, useLearned);
       onChange(current);
       return true;
     };
@@ -104,10 +122,6 @@ export function bindLegendSettings(container: HTMLElement, table: LegendTable | 
       input.oninput = () => { update(row); };
       input.onchange = () => { if (update(row)) draw(); };
       box.onchange = () => { if (update(row)) draw(); };
-      row.querySelector<HTMLButtonElement>('[data-legend-learned]')?.addEventListener('click', event => {
-        input.value = (event.currentTarget as HTMLElement).dataset.factor!; box.checked = false;
-        if (update(row)) draw();
-      });
     });
     container.querySelector<HTMLButtonElement>('#legend-reset')!.onclick = () => { current = []; onChange(current); draw(); };
   };

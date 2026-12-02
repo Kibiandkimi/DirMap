@@ -348,3 +348,4 @@ html.print-page, html.print-page body { height: auto; overflow: auto; background
 .legend-fixed .legend-swatch { width: 10px; height: 10px; flex-basis: 10px; border-radius: 3px; }
 .legend-result { margin: 8px 0 0; padding: 7px 10px; border-radius: 7px; background: #fcf7eb; border: 1px solid #ead8b8; color: #8a6a3a; font-size: 11px; }
 @media (max-width:720px) { .legend-row { grid-template-columns: 18px minmax(0,1fr) 72px; } .legend-forbid { grid-column: 2 / -1; min-height: 32px; } .legend-factor input { min-height: 40px; font-size: 14px; } }
+.legend-name small.legend-learned { color: #5d7f96; }

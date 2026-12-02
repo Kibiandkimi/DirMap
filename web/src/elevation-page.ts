@@ -1,5 +1,6 @@
 // Same stylesheet order as the course app, so the shared CSS chunk keeps
 // OpenLayers' defaults before this app's overrides.
+import { gradeText } from './transfer';
 import 'ol/ol.css';
 import './style.css';
 import './elevation.css';
@@ -137,7 +138,7 @@ function drawTravel() {
   host.innerHTML = `<strong>路线耗时学习 · 相对通行效率</strong><div class="learning-mode"><label>学习对象 <select id="height-learning-mode" aria-label="查看通行效率模型">${modes.map(m => `<option value="${e(m)}" ${m === learningMode ? 'selected' : ''}>${e(modeName(m))}</option>`).join('')}</select></label></div>
     <p>${selectedTrack ? '当前仅显示所选轨迹贡献的样本与路段。' + (hasScope ? '坡度曲线来自它参与的共同模型。' : '这条轨迹未参与此类耗时学习。') : legacy ? '这里是尚未更新的历史模型；合并最新轨迹后，步行和跑步会统一学习。' : '步行、跑步及跑走交替共同学习；个人快慢和持续配速变化单独估计。'} 路段效率 1.20 倍表示相同基础配速下，耗时约为 1 ÷ 1.20。</p>
     <div class="learning-metrics"><span><b>${records.length}</b>可用记录</span><span><b>${observations}</b>本区移动片段</span><span><b>${profile.corridorCount}</b>已学习路段</span><span><b>${minutes(records.reduce((sum, t) => sum + t.movingSec, 0))}</b>记录有效移动</span></div>
-    <p>${!hasScope ? '有效时间与过滤信息见下方贡献详情。' : profile.gradeLearned ? `已学习坡度 ${Math.round(profile.gradeRange[0] * 100)}% 至 ${Math.round(profile.gradeRange[1] * 100)}%；范围外延续基础坡度估计。` : '坡度变化的独立记录不足，坡度仍用基础估计。'} 每个局部路段至少需要 3 条独立记录，同一记录反复经过不增加独立票数。</p>
+    <p>${!hasScope ? '有效时间与过滤信息见下方贡献详情。' : gradeText(profile)} 每个局部路段至少需要 3 条独立记录，同一记录反复经过不增加独立票数。</p>
     ${paces.length ? `<p>估计了 ${paces.length} 个配速阶段，基准速度 ${Math.min(...paces).toFixed(2)}–${Math.max(...paces).toFixed(2)} m/s。${profile.residualLogMad !== null ? `拟合后相对离散约 ${(Math.expm1(profile.residualLogMad) * 100).toFixed(0)}%（训练数据，非预测精度）。` : ''}</p>` : ''}
     ${hasScope ? travelCharts(model, learningMode) : ''}
     ${records.length ? `<details class="efficiency-records"><summary>查看参与学习的记录及过滤数据</summary><table><thead><tr><th>记录</th><th>片段</th><th>停留剔除</th><th>无效时间 / 跳点</th></tr></thead><tbody>${records.map(t => `<tr><td><button class="text-button" data-inspect-track="${e(t.id)}">${e(status?.tracks.find(track => track.id === t.id)?.name ?? '轨迹')}</button></td><td>${t.regionObservations}</td><td>${minutes(t.stoppedSec)}</td><td>${t.rejectedPairs} 对</td></tr>`).join('')}</tbody></table></details>` : '<p>当前没有可用于这个模型的记录；没有时间或活动待确认的轨迹不会编造速度。</p>'}

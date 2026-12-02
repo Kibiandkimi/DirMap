@@ -455,7 +455,7 @@ function restorePlanFields(request: PlanRequest) {
   $<HTMLInputElement>('use-elevation').checked = request.useElevation !== false;
   $<HTMLInputElement>('use-learned-speed').checked = request.useLearnedSpeed !== false;
   $<HTMLInputElement>('travel-mode').value = 'foot';
-  legendRules = cleanLegendRules(request.legend, legendTable); renderLegend();
+  legendRules = cleanLegendRules(request.legend, legendTable, learnsFromTracks()); renderLegend();
   mandatory = new Set(request.mandatoryControlIds ?? []); missingPresetLabels = [];
   $<HTMLInputElement>('mandatory-order').checked = request.mandatoryOrder ?? false;
   $<HTMLInputElement>('people').value = String(request.teams.reduce((total, team) => total + team.people, 0));
@@ -553,9 +553,10 @@ async function loadLegend() {
     if (id !== activeId || version !== state?.version) return;
     legendMessage = '暂时读不到这张图的图例类别：' + (error instanceof Error ? error.message : String(error));
   }
-  legendRules = cleanLegendRules(legendRules, legendTable);
+  legendRules = cleanLegendRules(legendRules, legendTable, learnsFromTracks());
   renderLegend();
 }
+function learnsFromTracks() { return $<HTMLInputElement>('use-learned-speed').checked; }
 function renderLegend() {
   $('legend-summary').textContent = legendSummary(legendRules);
   $('legend-summary').classList.toggle('success', !legendRules.length);
@@ -564,7 +565,7 @@ function renderLegend() {
     $('legend-summary').textContent = legendSummary(rules);
     $('legend-summary').classList.toggle('success', !rules.length);
     resetPlan(); persistRules();
-  }, legendMessage);
+  }, legendMessage, learnsFromTracks());
 }
 function initializeRules() {
   mandatory = new Set(); missingPresetLabels = [];
@@ -987,7 +988,11 @@ document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach(button => but
 for (const id of ['people', 'teams', 'stagger', 'speed']) $<HTMLInputElement>(id).oninput = () => { restoredTeams = null; groupPreview(); renderCustomRoutes(); resetPlan(); persistRules(); };
 $<HTMLSelectElement>('objective').onchange = () => { resetPlan(); persistRules(); };
 $<HTMLInputElement>('use-elevation').onchange = () => { resetPlan(); persistRules(); };
-for (const id of ['use-learned-speed', 'travel-mode']) $(id).onchange = () => { resetPlan(); persistRules(); };
+for (const id of ['use-learned-speed', 'travel-mode']) $(id).onchange = () => {
+  // What a rule is measured against changes with this choice.
+  legendRules = cleanLegendRules(legendRules, legendTable, learnsFromTracks()); renderLegend();
+  resetPlan(); persistRules();
+};
 $<HTMLSelectElement>('course-mode').onchange = () => { missingPresetLabels = []; customMapTeam = null; mapPicker.cancel(); $('map-action-hint').classList.add('hidden'); resetPlan(); persistRules(); renderState(); };
 for (const id of ['pick-start', 'pick-finish']) $(id).onclick = async () => {
   if (!state?.registration || state.registrationStale) { notify('请先完成配准'); return; }

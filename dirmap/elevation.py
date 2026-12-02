@@ -112,7 +112,7 @@ def public_status():
             'needsRebuild': not built_from(source, built),
             'builtAt': built.get('builtAt'), 'tracks': [{**t, 'speedLearning': diagnostics.get(t['id']), 'duplicateOf': unused.get(t['id']),
                                                          'suggestedActivity': suggested_activity(t)} for t in source['tracks']],
-            'regions': built['regions'], 'travelModels': travel_models,
+            'regions': built['regions'], 'travelModels': travel_models, 'travelTransfer': built.get('travelTransfer'),
             'pointCount': sum(t['pointCount'] for t in contributing(source['tracks'])),
             'shared': True, 'datum': next(iter(datums)) if len(datums) == 1 else
             'mixed-height-references' if datums else 'relative-recorded-height'}
@@ -514,7 +514,8 @@ def rebuild(expected_version, progress=lambda p, m: None, operation_id=None):
         regions.append({**metadata, 'id': identifier, 'name': (old or {}).get('name'), 'inputSignature': signature,
                         'fingerprint': fingerprint({'input': signature, 'content': digest.hexdigest()}), 'artifact': artifact})
     follow_place_names({'regions': regions})
-    travel_models = travel.rebuild(tracks, regions, previous.get('travelModels', []), progress)
+    travel_models, shared = travel.rebuild(tracks, regions, previous.get('travelModels', []), progress,
+                                           shared=previous.get('travelTransfer'))
     with store.LOCK:
         if catalogue()['version'] != expected_version:
             raise Conflict('重建期间又有轨迹更新，请使用最新数据重新重建')
@@ -525,6 +526,7 @@ def rebuild(expected_version, progress=lambda p, m: None, operation_id=None):
                 history.append(record); current_files.add(record['artifact']); counts[record['id']] = counts.get(record['id'], 0)+1
         built = {'schema': SCHEMA, 'sourceVersion': expected_version,
                  'regions': regions, 'history': history, 'travelSchema': travel.SCHEMA, 'travelModels': travel_models,
+                 'travelTransfer': shared,
                  'builtAt': time.time(), 'operationId': operation_id}
         follow_place_names(built)
         store.atomic_json(root()/'models.json', built)

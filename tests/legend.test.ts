@@ -49,3 +49,27 @@ test('the panel lists only ground the sheet has, marks changes and names what st
   // A rule for ground the sheet lacks is still shown, so it can be removed.
   assert.match(legendSettingsHtml(table, [{ classId: 'lower', forbidden: true }]), /data-legend-class="lower"/);
 });
+
+test('coefficients recordings support become the starting value while the plan learns from tracks', async () => {
+  const { baselineFactor, learnedNote } = await import('../web/src/legend.ts');
+  const learned: LegendTable = { ...table, classes: table.classes.map(row => row.id === 'green'
+    ? { ...row, learned: { status: 'validated', factor: 1.3, windows: 50, tracks: 5, regions: 2, defaultFactor: 1.5 } }
+    : row.id === 'stairs' ? { ...row, learned: { status: 'insufficient_data', factor: null, windows: 4, tracks: 1, regions: 1, defaultFactor: 1.7 } } : row) };
+  const green = learned.classes[1], stairs = learned.classes[2];
+  assert.equal(baselineFactor(green, true), 1.3);
+  assert.equal(baselineFactor(green, false), 1.5);
+  assert.equal(baselineFactor(stairs, true), 1.7);
+  // Asking for the learned value is no rule; asking for the map's own value is one.
+  assert.deepEqual(cleanLegendRules([{ classId: 'green', factor: 1.3 }], learned, true), []);
+  assert.deepEqual(cleanLegendRules([{ classId: 'green', factor: 1.5 }], learned, true), [{ classId: 'green', factor: 1.5 }]);
+  assert.deepEqual(cleanLegendRules([{ classId: 'green', factor: 1.5 }], learned, false), []);
+  assert.deepEqual(changedRule(green, '1.5', false, true), { classId: 'green', factor: 1.5 });
+  assert.equal(changedRule(green, '1.3', false, true), null);
+  assert.match(learnedNote(green, true), /按轨迹学习 ×1.3（5 条轨迹、50 段/);
+  assert.match(learnedNote(green, false), /已关闭/);
+  assert.match(learnedNote(stairs), /尚不足以学习（1 条轨迹、4 段/);
+  assert.equal(learnedNote(table.classes[0]), '');
+  const html = legendSettingsHtml(learned, [], '', true);
+  assert.match(html, /data-legend-class="green"[\s\S]*?value="1.3"/);
+  assert.match(legendSettingsHtml(learned, [], '', false), /data-legend-class="green"[\s\S]*?value="1.5"/);
+});

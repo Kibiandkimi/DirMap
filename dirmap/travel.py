@@ -16,29 +16,76 @@ _models = OrderedDict()
 _lock = threading.RLock()
 
 
-def rebuild(tracks, regions, previous, progress=lambda *args: None):
-    from . import elevation
-    refs = []
-    for index, region in enumerate(regions):
-        group = [t for t in tracks if t['id'] in region['trackIds'] and t.get('kind') != 'contours']
-        signature = fingerprint({'schema': SCHEMA, 'height': region['fingerprint'],
+def rebuild(tracks, regions, previous, progress=lambda *args: None, sheets_for=None, shared=None):
+    """Travel models of every place, and what was carried between them.
+
+    A place's own corridors and, with enough recordings, its own grade
+    response are learned as before. What the recordings of all places
+    together say about grade and about each legend class is checked on
+    recordings left out, and offered to the places short of their own.
+    """
+    from . import elevation, transfer
+    if sheets_for is None:
+        from .service import legend_sheets as sheets_for
+    groups, sheets, own = {}, {}, {}
+    for region in regions:
+        groups[region['id']] = [t for t in tracks if t['id'] in region['trackIds'] and t.get('kind') != 'contours']
+        sheets[region['id']] = sheets_for(region)
+        own[region['id']] = fingerprint({'schema': SCHEMA, 'height': region['fingerprint'],
             'tracks': [[t['id'], t.get('activity', 'auto'),
                         hashlib.sha256(np.nan_to_num(np.asarray(t.get('times', []), float), nan=-1).astype('<f8').tobytes()
-                                       +np.asarray(t.get('breaks', []), '<i4').tobytes()).hexdigest()] for t in sorted(group, key=lambda t: t['id'])]})
-        old = next((r for r in previous if r.get('inputSignature') == signature), None)
-        if old and (elevation.root()/old['artifact']).is_file():
-            refs.append(old); continue
-        progress(86+int(10*index/max(1, len(regions))), f'校正个人配速，学习区域 {index+1} 的相对通行效率')
-        model = travel_model.build(group, Frame.of(region), elevation.Sampler([region]), region['bbox'])
+                                       +np.asarray(t.get('breaks', []), '<i4').tobytes()).hexdigest()] for t in sorted(groups[region['id']], key=lambda t: t['id'])]})
+    # What one place may borrow depends on every place and on the maps over them.
+    everything = fingerprint({'transfer': transfer.SCHEMA, 'places': sorted(own.values()),
+                              'sheets': sorted({sheet['key'] for found in sheets.values() for sheet in found})})
+    signatures = {region['id']: fingerprint({'own': own[region['id']], 'all': everything}) for region in regions}
+    kept = [next((r for r in previous if r.get('inputSignature') == signatures[region['id']] and r['regionId'] == region['id']), None) for region in regions]
+    if shared and shared.get('signature') == everything and all(old and (elevation.root()/old['artifact']).is_file() for old in kept):
+        return kept, shared
+    collected, models = {}, {}
+    for index, region in enumerate(regions):
+        progress(86+int(6*index/max(1, len(regions))), f'整理区域 {index+1} 的移动片段与所在地面')
+        frame = Frame.of(region)
+        rows, summaries = travel_model.collect(groups[region['id']], frame, elevation.Sampler([region]), region['bbox'])
+        foot = [r for r in rows if travel_model.learning_mode(r['mode']) == 'foot' and r['confidence'] > 0]
+        for row, ground in zip(foot, transfer.ground_of(foot, frame, sheets[region['id']])):
+            row['ground'] = ground
+        collected[region['id']] = rows
+        models[region['id']] = travel_model.build(groups[region['id']], frame, bbox=region['bbox'], collected=(rows, summaries))
+    progress(93, '校正个人配速，检验可迁移的坡度与图例通行效率')
+    grades = {mode: transfer.grade_transfer(collected, mode) for mode in travel_model.MODES}
+    for region in regions:
+        for mode, profile in models[region['id']]['profiles'].items():
+            transfer.use_grade(profile, grades[mode], region['id'])
+    classes = transfer.class_transfer(collected, {identifier: model['profiles']['foot']['coefficients'] for identifier, model in models.items()})
+    learned = transfer.learned_rules(classes)
+    shared = {'schema': transfer.SCHEMA, 'signature': everything, 'legend': learned, 'classes': classes,
+              'grade': {mode: {key: value for key, value in grade.items() if key != 'schema'} for mode, grade in grades.items()},
+              'sheets': len({sheet['key'] for found in sheets.values() for sheet in found})}
+    refs = []
+    for region in regions:
+        model = models[region['id']]
+        # The checked class coefficients travel with every place's model, so a
+        # course keeps the ones it was planned with.
+        model['legend'] = learned
         digest = fingerprint(model)
         artifact = 'travel-models/'+digest+'.json'
         store.atomic_json(elevation.root()/artifact, model)
         profiles = {mode: {k: v for k, v in profile.items() if k not in ('paceMps', 'corridors')}
                     | {'corridorCount': len(profile['corridors'])} for mode, profile in model['profiles'].items()}
         refs.append({'regionId': region['id'], 'name': region['name'], 'bbox': region['bbox'],
-                     'schema': SCHEMA, 'fingerprint': digest, 'inputSignature': signature, 'artifact': artifact,
+                     'schema': SCHEMA, 'fingerprint': digest, 'inputSignature': signatures[region['id']], 'artifact': artifact,
                      'profiles': profiles, 'tracks': model['tracks'], 'activityCounts': model['activityCounts']})
-    return refs
+    return refs, shared
+
+
+def learned_legend(enabled=True):
+    """Legend coefficients the recordings support, for plans that learn from tracks."""
+    from . import elevation
+    if not enabled:
+        return {}
+    shared = elevation.models().get('travelTransfer') or {}
+    return dict(shared.get('legend') or {}) if shared.get('schema') else {}
 
 
 def snapshot(state, enabled=True, mode='foot'):
@@ -47,8 +94,10 @@ def snapshot(state, enabled=True, mode='foot'):
     ids = {r['id'] for r in elevation.relevant(state)} if enabled else set()
     refs = [{k: r[k] for k in ('artifact', 'fingerprint', 'bbox', 'profiles')}
             for r in elevation.models().get('travelModels', []) if r['regionId'] in ids and r.get('schema') == SCHEMA]
-    return {'enabled': enabled, 'mode': mode, 'schema': SCHEMA, 'models': refs,
-            'revision': fingerprint({'schema': SCHEMA, 'mode': mode, 'models': [r['fingerprint'] for r in refs]}) if enabled else 'disabled'}
+    legend = learned_legend(enabled)
+    return {'enabled': enabled, 'mode': mode, 'schema': SCHEMA, 'models': refs, **({'legend': legend} if legend else {}),
+            'revision': fingerprint({'schema': SCHEMA, 'mode': mode, 'models': [r['fingerprint'] for r in refs],
+                                     **({'legend': legend} if legend else {})}) if enabled else 'disabled'}
 
 
 def available(frozen):
@@ -79,7 +128,7 @@ def diagnostics(region_id, track_id=None):
         profiles[mode] = {k: v for k, v in profile.items() if k not in ('paceMps', 'corridors')}
         profiles[mode].update(corridorCount=len(corridors), episodes=episodes,
             gradeCurve=[{'grade': round(float(g), 3), 'timeFactor': round(float(f), 4), 'baselineFactor': round(float(b), 4),
-                         'learned': bool(profile['gradeLearned'] and low <= g <= high)} for g, f, b in zip(grades, factors, fallback)],
+                         'learned': bool(prediction.grade_known and low <= g <= high)} for g, f, b in zip(grades, factors, fallback)],
             corridors=[{**c, 'coordinates': prediction.frame.to_lnglat([c['start'], c['end']]).tolist(),
                         'efficiency': round(float(np.exp(-c['logFactor'])), 4)} for c in corridors])
     return {'regionId': region_id, 'fingerprint': record['fingerprint'], 'selectedTrackId': track_id,
@@ -96,7 +145,7 @@ def load(record, mode):
             raise ValueError('这份路线所用的速度学习快照已不可用，请重新生成路线')
         if key not in _models:
             model = store.read_json(path)
-            if not model or model.get('schema') not in (SCHEMA, travel_model.LEGACY_SCHEMA) or fingerprint(model) != record['fingerprint']:
+            if not model or model.get('schema') not in travel_model.READABLE or fingerprint(model) != record['fingerprint']:
                 raise ValueError('速度学习快照不完整，请重新生成路线')
             _models[key] = travel_model.Predictor(model, mode)
         _models.move_to_end(key)
@@ -116,7 +165,7 @@ def edge_factors(graph, starts, ends, grades, base_factors, fixed=None):
     factors = np.asarray(base_factors)*np.exp(travel_model.grade_log_cost(grades, prior))
     coverage = np.zeros(len(starts))
     predictors = getattr(graph, 'travel_predictors', [])
-    if not any(p.profile.get('gradeLearned') or p.tree is not None for p in predictors) or not len(starts):
+    if not any(p.grade_known or p.tree is not None for p in predictors) or not len(starts):
         return factors, coverage
     for first in range(0, len(starts), 10000):
         last = min(len(starts), first+10000)
@@ -155,10 +204,10 @@ def attach(graph, base, frozen):
     graph.travel_predictors = []
     if not frozen or not frozen.get('enabled') or not frozen.get('models'):
         return graph
-    if frozen.get('schema') not in (SCHEMA, travel_model.LEGACY_SCHEMA):
+    if frozen.get('schema') not in travel_model.READABLE:
         raise ValueError('速度学习方法已更新，请重新生成路线')
     graph.travel_predictors = [load(r, frozen['mode']) for r in frozen['models']]
-    if not any(p.profile.get('gradeLearned') or p.tree is not None or
+    if not any(p.grade_known or p.tree is not None or
                not np.array_equal(p.profile.get('priorCoefficients', travel_model.PRIOR), travel_model.PRIOR)
                for p in graph.travel_predictors):
         graph.content_hash = hashlib.sha256((graph.content_hash+frozen['revision']+frozen['schema']).encode()).hexdigest()
@@ -214,12 +263,14 @@ def profile(graph, positions, surfaces):
     known = float(np.sum(length*coverage*ground))
     total = float(length.sum())
     grade_learned = False
-    if getattr(graph, 'elevation_node_heights', None) is not None and any(p.profile.get('gradeLearned') for p in getattr(graph, 'travel_predictors', [])):
+    predictors = getattr(graph, 'travel_predictors', [])
+    if getattr(graph, 'elevation_node_heights', None) is not None and any(p.grade_known for p in predictors):
         from .elevation_routing import local_heights
         height = local_heights(graph, positions, surfaces)
         grade_learned = bool(np.any(np.isfinite(height[:-1]) & np.isfinite(height[1:]) & ground & (length > .01)))
+    transferred = grade_learned and not any(p.profile.get('gradeLearned') for p in predictors)
     return {'enabled': True, 'mode': frozen['mode'], 'modelRevision': frozen['revision'],
             'coverageFraction': round(known/total, 4) if total else 0.,
             'learnedDistanceM': round(known, 1), 'fallbackDistanceM': round(max(0., total-known), 1),
-            'gradeLearned': grade_learned, 'movingTimeOnly': True,
+            'gradeLearned': grade_learned, 'gradeTransferred': transferred, 'movingTimeOnly': True,
             'status': 'learned' if known > 0 or grade_learned else 'insufficient_data'}

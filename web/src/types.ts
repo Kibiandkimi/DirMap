@@ -57,7 +57,7 @@ export interface Route {
     ascentM: number | null; descentM: number | null; estimated: boolean;
     profile: { distanceM: number; heightM: number | null }[] };
   speedLearning?: { enabled: boolean; mode: 'foot' | 'walk' | 'run'; modelRevision: string; coverageFraction: number;
-    learnedDistanceM: number; fallbackDistanceM: number; gradeLearned: boolean; movingTimeOnly: boolean;
+    learnedDistanceM: number; fallbackDistanceM: number; gradeLearned: boolean; gradeTransferred?: boolean; movingTimeOnly: boolean;
     status: 'learned' | 'insufficient_data' };
 }
 export interface TeamProgress {
@@ -99,7 +99,9 @@ export interface LegendRule { classId: string; factor?: number; forbidden?: bool
 export interface LegendClass {
   id: string; label: string; symbol?: string; color: string; adjustable: boolean; pixels: number;
   defaultFactor?: number; share?: number; areaM2?: number;
-  learned?: { factor: number; note: string };
+  /** What recordings say about this class; `validated` ones are the starting value of plans that learn from tracks. */
+  learned?: { status: 'validated' | 'confirms_map' | 'not_validated' | 'insufficient_data'; factor: number | null;
+    windows: number; tracks: number; regions: number; defaultFactor: number };
 }
 export interface LegendTable { schema: string; minFactor: number; maxFactor: number; classes: LegendClass[]; editedPixels: number }
 export interface AutoTeamRequest extends Omit<PlanRequest, 'teams' | 'customRoutes'> {

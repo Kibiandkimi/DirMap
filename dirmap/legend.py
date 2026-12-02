@@ -143,9 +143,15 @@ def ground_classes(classes, original_costs, ground_costs):
     return result
 
 
-def normalise(rules):
-    """Canonical form of a request's rules; an empty list is the map as recognised."""
+def normalise(rules, learned=None):
+    """Canonical form of a request's rules; an empty list changes nothing.
+
+    `learned` are coefficients recordings support for this plan. A rule
+    equal to the value the plan would use anyway is dropped, so a rule that
+    restores the map's own coefficient against a learned one is kept.
+    """
     chosen = {}
+    learned = learned or {}
     for rule in rules or []:
         identifier = rule.get('classId')
         if identifier not in BY_ID:
@@ -159,9 +165,18 @@ def normalise(rules):
         if factor is None or not np.isfinite(factor) or not MIN_FACTOR <= factor <= MAX_FACTOR:
             raise ValueError(f'图例通行系数须在 {MIN_FACTOR:g}–{MAX_FACTOR:g} 之间')
         factor = round(float(factor), 2)
-        if factor != BY_ID[identifier]['default']:
+        if factor != learned.get(identifier, BY_ID[identifier]['default']):
             chosen[identifier] = {'classId': identifier, 'factor': factor}
     return [chosen[identifier] for identifier in ORDER if identifier in chosen]
+
+
+def effective(rules, learned=None):
+    """What differs from the recognised map once learned and chosen coefficients are combined."""
+    learned = learned or {}
+    chosen = {rule['classId']: rule for rule in normalise(rules, learned)}
+    combined = [chosen.get(identifier) or ({'classId': identifier, 'factor': learned[identifier]} if identifier in learned else None)
+                for identifier in ORDER]
+    return normalise([rule for rule in combined if rule])
 
 
 def revision(rules):
@@ -177,7 +192,7 @@ def describe(rules):
     return '、'.join(parts)
 
 
-def table(classes, area_per_pixel=None, fixed=None, colours=None):
+def table(classes, area_per_pixel=None, fixed=None, colours=None, learned=None):
     """What the sheet contains, for the settings panel.
 
     Shares are of the ground a route may use, so the white page around the
@@ -194,6 +209,8 @@ def table(classes, area_per_pixel=None, fixed=None, colours=None):
                'share': round(count/walkable, 4) if walkable else 0.}
         if area_per_pixel:
             row['areaM2'] = round(count*area_per_pixel, 1)
+        if item['id'] in (learned or {}):
+            row['learned'] = learned[item['id']]
         rows.append(row)
     for item in FIXED:
         value = (fixed or {}).get(item['id'])
@@ -248,7 +265,9 @@ def _edge_changes(graph, costs, closed):
     """Cost ratio and survival of every undirected ground edge that can change.
 
     Leaf centres lie on a half-pixel lattice, so edges fall into a few
-    hundred shapes; each shape's pixel footprint is computed once.
+    hundred shapes; each shape's pixel footprint is computed once. Only
+    edges with an end near re-costed or closed ground are looked at: most
+    rules touch a small part of a sheet.
     """
     weights = graph.weights
     count = weights.shape[0]
@@ -259,6 +278,15 @@ def _edge_changes(graph, costs, closed):
     if surfaces is not None:
         ground = graph.surface_order.index('ground')
         upper &= (surfaces[rows] == ground) & (surfaces[cols] == ground)
+    # The longest edge spans two leaves and a little: no pixel it touches is
+    # farther than this from a pixel one of its two leaves owns.
+    reach = 2*graph.step+2
+    near = cv2.dilate((closed | (costs != graph.costs)).astype(np.uint8), np.ones((2*reach+1, 2*reach+1), np.uint8)) > 0
+    affected = np.zeros(count, bool)
+    affected[graph.owner[near & (graph.owner >= 0)]] = True
+    affected[getattr(graph, 'base_node_count', count):] = True  # portal vertices own no pixel
+    del near
+    upper &= affected[rows] | affected[cols]
     position = np.flatnonzero(upper)
     a, b = rows[position], cols[position]
     del rows, upper
@@ -335,6 +363,8 @@ def apply(base, classes, rules):
     unchanged = np.isnan(costs) | (base.costs <= 0)
     costs[unchanged] = base.costs[unchanged]
     del unchanged
+    if not closed.any() and np.array_equal(costs, base.costs):
+        return base  # the sheet has none of the ground these rules are about
     position, a, b, ratio, keep = _edge_changes(base, costs, closed)
     graph = copy.copy(base)
     graph.__dict__.pop('_component_trees', None)
@@ -382,7 +412,8 @@ def apply(base, classes, rules):
     if getattr(base, 'surface_data', None) is not None:
         graph.surface_data = {**base.surface_data, 'ground': {**base.surface_data['ground'], 'costs': costs, 'owner': owner}}
     graph.terrain_costs = base.costs
-    graph.component_count, graph.components = connected_components(graph.weights, directed=False)
+    if not keep.all():
+        graph.component_count, graph.components = connected_components(graph.weights, directed=False)
     graph.legend_rules = rules
     graph.base_content_hash = getattr(base, 'base_content_hash', base.content_hash)
     graph.content_hash = hashlib.sha256((base.content_hash+SCHEMA+revision(rules)).encode()).hexdigest()

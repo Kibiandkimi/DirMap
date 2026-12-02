@@ -15,7 +15,7 @@ import zipfile
 import cv2
 import numpy as np
 
-from .geometry import Frame, Registration
+from .geometry import Frame, Registration, affine_points
 from .access import AccessResolver
 from .graph import build_graph, expand_route, plan_matrix
 from .optimizer import solve, evaluate_routes
@@ -598,7 +598,50 @@ def legend_table(state):
         while len(LEGEND_TABLES) >= 16:
             LEGEND_TABLES.pop(next(iter(LEGEND_TABLES)))
         LEGEND_TABLES[key] = legend_rules.table(classes, area, metadata['fixed'], metadata['colours'])
-    return copy.deepcopy(LEGEND_TABLES[key])
+    table = copy.deepcopy(LEGEND_TABLES[key])
+    # What recordings say about each class changes with every rebuild.
+    evidence = (elevation.models().get('travelTransfer') or {}).get('classes') or {}
+    for row in table['classes']:
+        if row['id'] in evidence:
+            row['learned'] = evidence[row['id']]
+    return table
+
+
+def legend_sheets(region):
+    """Registered maps over a terrain region, finest first, from every workbench.
+
+    Only which legend class a recorded window crossed is taken from a map;
+    the same printed sheet in several workbenches counts once.
+    """
+    west, south, east, north = region['bbox']
+    found = {}
+    for workspace in store.workspaces():
+        with store.using(workspace):
+            for asset in store.catalog():
+                try:
+                    state = store.get_state(asset['id']) if store.valid_project(asset['id']) else None
+                    if (not state or not state.get('registration') or state.get('terrainSchema') != TERRAIN_SCHEMA
+                            or state['sourceHash'] in found or registration_stale(state)):
+                        continue
+                    reg = Registration.from_dict(state['registration'])
+                    corners = [[0, 0], [state['width']-1, 0], [state['width']-1, state['height']-1], [0, state['height']-1]]
+                    lnglat = Frame.of(state).to_lnglat(affine_points(reg.affine, corners))
+                    bbox = [*lnglat.min(axis=0).tolist(), *lnglat.max(axis=0).tolist()]
+                    if bbox[0] > east or bbox[2] < west or bbox[1] > north or bbox[3] < south:
+                        continue
+                    terrain = store.artifact_path(state, 'terrain.npz')
+                    key = hashlib.sha256(json.dumps([legend_rules.SCHEMA, state['sourceHash'], state['registration'],
+                                                     store.file_hash(terrain)], sort_keys=True).encode()).hexdigest()
+                except (OSError, ValueError, KeyError):
+                    continue  # one unreadable project must not stop a shared rebuild
+                def load(workspace=workspace, asset_id=asset['id'], bbox=bbox):
+                    with store.using(workspace):
+                        current = store.get_state(asset_id)
+                        classes, _ = sheet_legend(current)
+                        return {'classes': classes, 'registration': sheet_registration(current), 'frame': Frame.of(current), 'bbox': bbox}
+                found[state['sourceHash']] = {'key': key, 'bbox': bbox, 'load': load,
+                                              'scale': float(np.sqrt(abs(np.linalg.det(reg.affine[:, :2]))))}
+    return sorted(found.values(), key=lambda sheet: (sheet['scale'], sheet['key']))
 
 
 def sheet_registration(state, semantics=None):
@@ -659,7 +702,9 @@ def _get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=Tr
     frozen = elevation_snapshot if elevation_snapshot is not None else elevation_routing.snapshot(state, use_elevation, use_travel, travel_mode)
     if elevation_snapshot is not None and not elevation_routing.available(frozen):
         raise ValueError('这份路线所用的地形或速度快照已不可用，请重新生成路线')
-    rules = legend_rules.normalise(legend)
+    # Coefficients the recordings support are part of the frozen travel
+    # snapshot; the plan's own rules take precedence over them.
+    rules = legend_rules.effective(legend, (frozen.get('travel') or {}).get('legend'))
     tag = (frozen['revision'], frozen.get('gradeSchema'), (frozen.get('travel') or {}).get('revision'), (frozen.get('travel') or {}).get('mode'),
            legend_rules.revision(rules) if rules else None)
     cached = load_base_graph(state, measured_only)

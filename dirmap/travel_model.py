@@ -15,8 +15,10 @@ from scipy.spatial import cKDTree
 
 from .geometry import Frame
 
-SCHEMA = 'foot-efficiency-corridor-v2'
+SCHEMA = 'foot-efficiency-transfer-v3'
 LEGACY_SCHEMA = 'activity-pace-corridor-v1'
+# Courses published with these keep their frozen models and their hashes.
+READABLE = (SCHEMA, 'foot-efficiency-corridor-v2', LEGACY_SCHEMA)
 ACTIVITIES = ('auto', 'foot', 'walk', 'run', 'bicycle', 'exclude')
 MODES = ('foot', 'bicycle')
 CELL_M = 50.
@@ -183,7 +185,9 @@ def fit_profile(rows, mode):
                'corridors': [], 'residualLogMad': None, 'paceMps': {}, 'status': 'insufficient_data'}
     if len(rows) < 12 or profile['tracks'] < MIN_TRACKS:
         return profile
-    keys = [corridor_key(r['start'], r['end']) for r in rows]
+    # Rows pooled from several places carry their place: equal local
+    # coordinates in two frames are not one corridor.
+    keys = [(r.get('region'), *corridor_key(r['start'], r['end'])) for r in rows]
     by_key, episodes = {}, {}
     for key, row in zip(keys, rows):
         by_key.setdefault(key, len(by_key)); episodes.setdefault(row['episode'], len(episodes))
@@ -265,7 +269,8 @@ def fit_profile(rows, mode):
     return profile
 
 
-def build(tracks, frame, sampler=None, bbox=None):
+def collect(tracks, frame, sampler=None, bbox=None):
+    """Moving windows of every recording inside one place, and each recording's summary."""
     rows, summaries = [], []
     for track in sorted(tracks, key=lambda t: t['id']):
         if track.get('kind') == 'contours':
@@ -278,6 +283,11 @@ def build(tracks, frame, sampler=None, bbox=None):
             observed = [r for r, yes in zip(observed, keep) if yes]
         summary['regionObservations'] = len(observed)
         rows.extend(observed); summaries.append(summary)
+    return rows, summaries
+
+
+def build(tracks, frame, sampler=None, bbox=None, collected=None):
+    rows, summaries = collected if collected is not None else collect(tracks, frame, sampler, bbox)
     profiles = {mode: fit_profile(rows, mode) for mode in MODES}
     return {'schema': SCHEMA, 'frame': frame.as_dict(), 'bbox': bbox, 'profiles': profiles, 'tracks': summaries,
             'observations': len(rows), 'activityCounts': dict(Counter(t['inferredActivity'] for t in summaries))}
@@ -297,6 +307,11 @@ class Predictor:
         self.log_factor = np.array([c['logFactor'] for c in corridors])
         self.counts = np.array([c['tracks'] for c in corridors])
         self.tree = cKDTree((self.a+self.b)/2) if corridors else None
+
+    @property
+    def grade_known(self):
+        """A response from recordings: this place's own, or one checked elsewhere."""
+        return bool(self.profile.get('gradeLearned') or self.profile.get('gradeTransferred'))
 
     def local_effect(self, starts, ends):
         starts, ends = np.asarray(starts, float).reshape(-1, 2), np.asarray(ends, float).reshape(-1, 2)
@@ -335,7 +350,7 @@ class Predictor:
         grades = np.asarray(grades, float)
         prior = self.profile.get('priorCoefficients', PRIOR)
         result = grade_log_cost(grades, prior)
-        if self.profile.get('gradeLearned'):
+        if self.grade_known:
             low, high = self.profile['gradeRange']
             # Outside observed grades, continue with the prior derivative.
             clipped = np.clip(np.nan_to_num(grades), low, high)

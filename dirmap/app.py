@@ -101,7 +101,7 @@ class LegendRule(Model):
 def plan_payload(request):
     """Stored and hashed form of a planning request: legend rules in canonical order."""
     payload = request.model_dump()
-    payload['legend'] = legend_rules.normalise(payload['legend'])
+    payload['legend'] = legend_rules.normalise(payload['legend'], service.travel.learned_legend(payload['useLearnedSpeed']))
     return payload
 
 

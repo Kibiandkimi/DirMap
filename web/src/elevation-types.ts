@@ -42,6 +42,7 @@ export interface TravelDiagnostics {
   tracks: (NonNullable<HeightTrack['speedLearning']> & { id: string; regionObservations: number; episodes: number; rejectedPairs: number })[];
   profiles: Record<string, {
     mode: string; tracks: number; observations: number; gradeLearned: boolean; corridorCount: number; status: string;
+    gradeTransferred?: boolean; transfer?: import('./transfer').TransferSummary;
     gradeRange: [number, number]; residualLogMad: number | null;
     gradeCurve: { grade: number; timeFactor: number; baselineFactor: number; learned: boolean }[];
     episodes: { id: string; trackId: string; paceMps: number }[];

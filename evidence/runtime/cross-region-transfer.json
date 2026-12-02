@@ -1,0 +1,307 @@
+{
+  "schema": "foot-efficiency-transfer-v3",
+  "transferSchema": "cross-region-transfer-v1",
+  "scope": "用已有轨迹检验：留出一个地区，用其余地区的记录学习坡度响应，再预测该地区的记录；误差为同一配速阶段内对数配速的平均绝对残差。图例类别只统计两侧 8 m 内几乎全为同一类地面的移动片段。这是对已有记录的留出检验，不是现场计时验收。",
+  "tracks": 116,
+  "timedTracks": 110,
+  "regions": 4,
+  "registeredSheets": 6,
+  "elapsedSec": 16.6,
+  "grade": {
+    "foot": {
+      "status": "validated",
+      "coefficients": [
+        2.124020301818028,
+        0.28423204023698334,
+        3.5710667240446234
+      ],
+      "priorCoefficients": [
+        3.5,
+        -3.5,
+        3.5
+      ],
+      "gradeRange": [
+        -0.05529544737452266,
+        0.05716086373089998
+      ],
+      "tracks": 41,
+      "observations": 2083,
+      "regions": 4,
+      "validation": {
+        "method": "leave_one_place_out",
+        "regions": 4,
+        "observations": 2038,
+        "priorError": 0.13773,
+        "transferError": 0.12511,
+        "changeFraction": -0.0917
+      },
+      "heldOut": [
+        {
+          "regionId": "07391c4dd1c74a4c",
+          "observations": 1523,
+          "tracks": 37,
+          "priorError": 0.12852,
+          "transferError": 0.11606,
+          "changeFraction": -0.0969,
+          "contradicts": false,
+          "region": "深圳大学粤海校区"
+        },
+        {
+          "regionId": "712fa6fd009a4ac3",
+          "observations": 182,
+          "tracks": 2,
+          "priorError": 0.15737,
+          "transferError": 0.13317,
+          "changeFraction": -0.1538,
+          "contradicts": false,
+          "region": "大沙河公园"
+        },
+        {
+          "regionId": "ebeb3437d3594aa9",
+          "observations": 131,
+          "tracks": 1,
+          "priorError": 0.10856,
+          "transferError": 0.11059,
+          "changeFraction": 0.0187,
+          "contradicts": false,
+          "region": "地形区域 3"
+        },
+        {
+          "regionId": "18ee2d8051744263",
+          "observations": 202,
+          "tracks": 1,
+          "priorError": 0.20838,
+          "transferError": 0.19545,
+          "changeFraction": -0.0621,
+          "contradicts": false,
+          "region": "地形区域 4"
+        }
+      ]
+    },
+    "bicycle": {
+      "status": "validated_in_one_place",
+      "coefficients": [
+        3.879946195808668,
+        -2.9747797604596395,
+        5.227905759252261
+      ],
+      "priorCoefficients": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "gradeRange": [
+        -0.03868306873839335,
+        0.043130193651631524
+      ],
+      "tracks": 64,
+      "observations": 1317,
+      "regions": 1,
+      "validation": {
+        "method": "leave_recordings_out",
+        "regions": 1,
+        "observations": 1266,
+        "priorError": 0.19065,
+        "transferError": 0.18236,
+        "changeFraction": -0.0435
+      },
+      "heldOut": [
+        {
+          "regionId": "07391c4dd1c74a4c",
+          "observations": 1266,
+          "tracks": 64,
+          "priorError": 0.19065,
+          "transferError": 0.18236,
+          "changeFraction": -0.0435,
+          "contradicts": false,
+          "region": "深圳大学粤海校区"
+        }
+      ]
+    }
+  },
+  "places": [
+    {
+      "region": "深圳大学粤海校区",
+      "profiles": {
+        "foot": {
+          "status": "learned",
+          "tracks": 37,
+          "observations": 1563,
+          "gradeLearned": true,
+          "gradeTransferred": false,
+          "coefficients": [
+            2.138,
+            0.401,
+            4.535
+          ],
+          "used": false,
+          "reason": "learned_here"
+        },
+        "bicycle": {
+          "status": "learned",
+          "tracks": 64,
+          "observations": 1317,
+          "gradeLearned": true,
+          "gradeTransferred": false,
+          "coefficients": [
+            3.88,
+            -2.975,
+            5.228
+          ],
+          "used": false,
+          "reason": "learned_here"
+        }
+      }
+    },
+    {
+      "region": "大沙河公园",
+      "profiles": {
+        "foot": {
+          "status": "transferred",
+          "tracks": 2,
+          "observations": 182,
+          "gradeLearned": false,
+          "gradeTransferred": true,
+          "coefficients": [
+            2.124,
+            0.284,
+            3.571
+          ],
+          "used": true,
+          "reason": "validated"
+        },
+        "bicycle": {
+          "status": "transferred",
+          "tracks": 0,
+          "observations": 0,
+          "gradeLearned": false,
+          "gradeTransferred": true,
+          "coefficients": [
+            3.88,
+            -2.975,
+            5.228
+          ],
+          "used": true,
+          "reason": "validated_in_one_place"
+        }
+      }
+    },
+    {
+      "region": "地形区域 3",
+      "profiles": {
+        "foot": {
+          "status": "transferred",
+          "tracks": 1,
+          "observations": 131,
+          "gradeLearned": false,
+          "gradeTransferred": true,
+          "coefficients": [
+            2.124,
+            0.284,
+            3.571
+          ],
+          "used": true,
+          "reason": "validated"
+        },
+        "bicycle": {
+          "status": "transferred",
+          "tracks": 0,
+          "observations": 0,
+          "gradeLearned": false,
+          "gradeTransferred": true,
+          "coefficients": [
+            3.88,
+            -2.975,
+            5.228
+          ],
+          "used": true,
+          "reason": "validated_in_one_place"
+        }
+      }
+    },
+    {
+      "region": "地形区域 4",
+      "profiles": {
+        "foot": {
+          "status": "transferred",
+          "tracks": 1,
+          "observations": 207,
+          "gradeLearned": false,
+          "gradeTransferred": true,
+          "coefficients": [
+            2.124,
+            0.284,
+            3.571
+          ],
+          "used": true,
+          "reason": "validated"
+        },
+        "bicycle": {
+          "status": "transferred",
+          "tracks": 0,
+          "observations": 0,
+          "gradeLearned": false,
+          "gradeTransferred": true,
+          "coefficients": [
+            3.88,
+            -2.975,
+            5.228
+          ],
+          "used": true,
+          "reason": "validated_in_one_place"
+        }
+      }
+    }
+  ],
+  "legendClasses": {
+    "open": {
+      "defaultFactor": 1.0,
+      "windows": 4,
+      "tracks": 1,
+      "regions": 1,
+      "status": "insufficient_data",
+      "factor": null
+    },
+    "white": {
+      "defaultFactor": 1.0,
+      "windows": 0,
+      "tracks": 0,
+      "regions": 0,
+      "status": "insufficient_data",
+      "factor": null
+    },
+    "green": {
+      "defaultFactor": 1.5,
+      "windows": 10,
+      "tracks": 2,
+      "regions": 2,
+      "status": "insufficient_data",
+      "factor": null
+    },
+    "stairs": {
+      "defaultFactor": 1.7,
+      "windows": 0,
+      "tracks": 0,
+      "regions": 0,
+      "status": "insufficient_data",
+      "factor": null
+    },
+    "lower": {
+      "defaultFactor": 1.0,
+      "windows": 0,
+      "tracks": 0,
+      "regions": 0,
+      "status": "insufficient_data",
+      "factor": null
+    },
+    "other": {
+      "defaultFactor": 1.0,
+      "windows": 0,
+      "tracks": 0,
+      "regions": 0,
+      "status": "insufficient_data",
+      "factor": null
+    }
+  },
+  "learnedLegend": {}
+}
