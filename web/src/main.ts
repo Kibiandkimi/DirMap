@@ -44,7 +44,7 @@ let missingPresetLabels: string[] = [];
 let customDrafts: Record<string, string> = {};
 let restoredTeams: PlanRequest['teams'] | null = null;
 let customMapTeam: string | null = null;
-let legendTable: LegendTable | null = null, legendRules: LegendRule[] = [], legendMessage = '';
+let legendTable: LegendTable | null = null, legendRules: LegendRule[] = [], legendMessage = '', legendFor = '', legendShown: string | null = null;
 let startPixel: Pixel | null = null, finishPixel: Pixel | null = null;
 let startSurfaceId: string | null = null, finishSurfaceId: string | null = null;
 let anchors: Anchor[] = [];
@@ -198,6 +198,7 @@ $('objective').insertAdjacentHTML('afterend', '<div class="elevation-option"><la
 $('group-preview').insertAdjacentHTML('beforebegin', '<div class="travel-option"><input id="travel-mode" type="hidden" value="foot"><strong>徒步通行效率 · 跑走均可</strong><label class="check-label"><input id="use-learned-speed" type="checkbox" checked>从轨迹学习耗时</label><small>合并步行、跑步和跑走交替的记录，学习相对通行效率；上方速度填写本队平地移动速度。</small></div>');
 if (!courseId && !groupCode) document.querySelector('.header-context')?.insertAdjacentHTML('beforeend', '<a class="text-link" href="/elevation">共享地形 ↗</a>');
 $('group-preview').insertAdjacentHTML('beforebegin', '<details class="legend-settings" id="legend-settings"><summary>图例通行系数与禁行 <span id="legend-summary" class="status-tag">按地图默认</span></summary><div id="legend-body"></div></details>');
+$('legend-settings').addEventListener('toggle', refreshLegend);
 $('group-preview').insertAdjacentHTML('afterend', '<details class="auto-team-settings"><summary>按分队收益自动选择队数</summary><div class="form-grid"><label>每队至少几人<input id="auto-min-people" type="number" min="1" max="500" value="2"></label><label>最多比较几队<input id="auto-max-teams" type="number" min="1" max="30" value="30"></label><label>保留最佳改善收益 <span>%</span><input id="auto-gain" type="number" min="50" max="100" step="5" value="90"></label></div><p class="muted compact">比较允许的全部队数，选择达到收益目标的最少队数。沿用总人数、速度、出发间隔与当前优化目标。</p><button id="recommend-teams" class="soft-button wide">比较收益并自动分队</button><p id="auto-team-hint" class="muted compact"></p></details>');
 for (const id of ['auto-min-people', 'auto-max-teams', 'auto-gain']) $(id).oninput = () => { resetPlan(); persistRules(); };
 $('map-summary').insertAdjacentHTML('afterend', '<details class="job-history"><summary>处理记录与恢复</summary><p class="muted compact">刷新页面或服务重启后，可在这里接续原任务。</p><button id="refresh-jobs" class="text-button">刷新记录</button><div id="job-history-list"></div></details>');
@@ -538,34 +539,52 @@ function persistRules() {
   try { localStorage.setItem(rulesKey(), JSON.stringify({ mode: value('course-mode'), objective: value('objective'), useElevation: $<HTMLInputElement>('use-elevation').checked, useLearnedSpeed: $<HTMLInputElement>('use-learned-speed').checked, travelMode: value('travel-mode'), legend: legendRules, mandatory: [...mandatory], order: $<HTMLInputElement>('mandatory-order').checked, selected: state?.controls.filter(c => c.required).map(c => c.id), customDrafts, controlOrder: state?.controls.map(c => c.id), teamInputs: courseTeams(), autoTeams: { minPeoplePerTeam: number('auto-min-people'), maxTeams: number('auto-max-teams'), targetGainFraction: number('auto-gain') / 100 } })); }
   catch { /* Planning still works if private mode prevents local preferences. */ }
 }
-/** The sheet's kinds of ground; a newer map choice discards a slower answer. */
-async function loadLegend() {
-  const id = activeId, version = state?.version;
-  legendTable = null; legendMessage = '';
-  if (!state?.registration) { renderLegend(); return; }
-  if (needsRecognitionUpdate()) { legendMessage = '更新识别与通行后，可在这里调整各类地面的通行系数。'; renderLegend(); return; }
-  renderLegend();
-  try {
-    const table = await api<LegendTable>(`/api/maps/${id}/legend`);
-    if (id !== activeId || version !== state?.version) return;
-    legendTable = table;
-  } catch (error) {
-    if (id !== activeId || version !== state?.version) return;
-    legendMessage = '暂时读不到这张图的图例类别：' + (error instanceof Error ? error.message : String(error));
-  }
+/** The map and version the legend table was last asked for. */
+function legendKey() { return `${activeId}:${state?.version}`; }
+/**
+ * The sheet's kinds of ground; a newer request discards a slower answer.
+ * `refresh` is for a sheet that changed while it is shown (passages
+ * corrected, recognition updated, registration fitted): its table stays on
+ * screen until the new one is there.
+ */
+async function loadLegend(refresh = false) {
+  const id = activeId, key = legendKey(), previous = refresh ? legendTable : null;
+  legendFor = key; legendMessage = '';
+  // Another sheet, or this one changed: what was drawn no longer describes it.
+  showLegendClass(null);
+  if (!state?.registration) { legendTable = null; renderLegend(); return; }
+  if (needsRecognitionUpdate()) { legendTable = null; legendMessage = '更新识别与通行后，可在这里调整各类地面的通行系数。'; renderLegend(); return; }
+  if (!previous) { legendTable = null; legendMessage = '正在读取这张图的图例类别…'; renderLegend(); }
+  let table: LegendTable | null = null, message = '';
+  try { table = await api<LegendTable>(`/api/maps/${id}/legend`); }
+  catch (error) { message = '暂时读不到这张图的图例类别：' + (error instanceof Error ? error.message : String(error)); }
+  if (legendFor !== key) return;
+  // The same table again: leave the rows, and a number being typed, alone.
+  if (table && previous && JSON.stringify(table) === JSON.stringify(previous)) return;
+  legendTable = table; legendMessage = message;
   legendRules = cleanLegendRules(legendRules, legendTable, learnsFromTracks());
   renderLegend();
 }
 function learnsFromTracks() { return $<HTMLInputElement>('use-learned-speed').checked; }
-function renderLegend() {
+/** Where one kind of ground lies, drawn over the map; `null` takes it away. */
+function showLegendClass(classId: string | null) {
+  legendShown = classId;
+  campusMap.setLegendClass(state, classId);
+}
+/** Only an open panel asks again; a folded one does when it is opened. */
+function refreshLegend() {
+  if (state && legendFor !== legendKey() && $<HTMLDetailsElement>('legend-settings').open) void loadLegend(true);
+}
+function showLegendSummary() {
   $('legend-summary').textContent = legendSummary(legendRules);
   $('legend-summary').classList.toggle('success', !legendRules.length);
+}
+function renderLegend() {
+  showLegendSummary();
   bindLegendSettings($('legend-body'), legendTable, legendRules, rules => {
     legendRules = rules;
-    $('legend-summary').textContent = legendSummary(rules);
-    $('legend-summary').classList.toggle('success', !rules.length);
-    resetPlan(); persistRules();
-  }, legendMessage, learnsFromTracks());
+    showLegendSummary(); resetPlan(); persistRules();
+  }, legendMessage, learnsFromTracks(), showLegendClass, legendShown);
 }
 function initializeRules() {
   mandatory = new Set(); missingPresetLabels = [];
@@ -757,6 +776,7 @@ async function updateOverlays() {
 }
 function renderState() {
   syncTaskButtons();
+  refreshLegend();
   renderEndpointSurfaces();
   $('analysis-update').classList.toggle('hidden', !needsRecognitionUpdate() || !state?.registration || !!state?.registrationStale);
   renderMixedRules();

@@ -72,7 +72,7 @@ export function legendSummary(rules: LegendRule[]): string {
   return rules.length ? `已调整 ${rules.length} 项` : '按地图默认';
 }
 
-export function legendSettingsHtml(table: LegendTable | null, rules: LegendRule[], message = '', useLearned = true): string {
+export function legendSettingsHtml(table: LegendTable | null, rules: LegendRule[], message = '', useLearned = true, shown: string | null = null): string {
   if (!table) return `<p class="muted compact">${escape(message || '识别并配准地图后，可在这里调整各类地面的通行系数。')}</p>`;
   const chosen = new Map(rules.map(rule => [rule.classId, rule]));
   const present = table.classes.filter(row => row.adjustable && (row.pixels > 0 || chosen.has(row.id)));
@@ -80,50 +80,91 @@ export function legendSettingsHtml(table: LegendTable | null, rules: LegendRule[
   const rows = present.map(row => {
     const rule = chosen.get(row.id);
     const factor = rule?.factor ?? baselineFactor(row, useLearned);
-    const note = learnedNote(row, useLearned);
-    const learned = note ? `<small class="legend-learned">${escape(note)}</small>` : '';
+    const learned = learnedNote(row, useLearned);
+    const note = [row.symbol, share(row)].filter(Boolean).join(' · ');
+    // The name and both controls share one line; what the class looks like
+    // on the sheet runs underneath at full width instead of in a narrow column.
     return `<div class="legend-row${rule ? ' changed' : ''}${rule?.forbidden ? ' closed' : ''}" data-legend-class="${escape(row.id)}">
       <i class="legend-swatch" style="background:${escape(row.color)}"></i>
-      <span class="legend-name">${escape(row.label)}<small>${escape([row.symbol, share(row)].filter(Boolean).join(' · '))}</small>${learned}</span>
+      <span class="legend-name">${escape(row.label)}</span>
       <label class="legend-factor"><span>系数</span><input type="number" inputmode="decimal" min="${table.minFactor}" max="${table.maxFactor}" step="0.1" value="${factor}" ${rule?.forbidden ? 'disabled' : ''} aria-label="${escape(row.label)}通行系数"></label>
       <label class="check-label legend-forbid"><input type="checkbox" ${rule?.forbidden ? 'checked' : ''} aria-label="${escape(row.label)}禁行">禁行</label>
+      <small class="legend-note">${escape(note)}${learned ? `<span class="legend-learned">${escape(learned)}</span>` : ''}${row.pixels > 0 ? `<button type="button" class="text-button legend-show" data-legend-show="${escape(row.id)}" aria-pressed="${shown === row.id}">在图上显示</button>` : ''}</small>
     </div>`;
   }).join('');
   return `<p class="muted compact">只影响接下来的规划，不修改地图，已发布的课程也不变。系数是相对平地铺装路面的耗时倍数：1 为正常，2 为慢一倍；勾选“禁行”后路线不经过这类地面。</p>
     <div class="legend-rows">${rows || '<p class="muted compact">这张图没有可调整的地面类别。</p>'}</div>
-    <p id="legend-error" class="muted compact danger" role="alert"></p>
+    <p id="legend-error" class="legend-error danger" role="alert"></p>
     <div class="legend-actions"><button type="button" id="legend-reset" class="text-button" ${rules.length ? '' : 'disabled'}>恢复地图默认</button></div>
-    ${fixed.length ? `<p class="muted compact">始终禁行：${fixed.map(row => `<span class="legend-fixed"><i class="legend-swatch" style="background:${escape(row.color)}"></i>${escape(row.label)}</span>`).join('')}。确需开放某处时，请在“原图 → 通行区域”中修正。</p>` : ''}`;
+    ${fixed.length ? `<p class="muted compact legend-fixed-list">始终禁行：${fixed.map(row => `<span class="legend-fixed"><i class="legend-swatch" style="background:${escape(row.color)}"></i>${escape(row.label)}</span>`).join('')}<span class="legend-fixed-note">确需开放某处时，请到“通行核验”中打开原图修正通行区域。</span></p>` : ''}`;
 }
 
 /**
  * Draw the table into `container` and report every change of the rules.
  * `onChange` receives the complete, cleaned rule list.
+ *
+ * The table is drawn once. A change then updates its own row in place: a
+ * redraw would take the keyboard focus away from the field or checkbox the
+ * teacher is using, and with it the Tab order.
  */
-export function bindLegendSettings(container: HTMLElement, table: LegendTable | null, rules: LegendRule[], onChange: (rules: LegendRule[]) => void, message = '', useLearned = true) {
+export function bindLegendSettings(container: HTMLElement, table: LegendTable | null, rules: LegendRule[], onChange: (rules: LegendRule[]) => void,
+    message = '', useLearned = true, onShow?: (classId: string | null) => void, shown: string | null = null) {
   let current = cleanLegendRules(rules, table, useLearned);
-  const draw = () => {
-    container.innerHTML = legendSettingsHtml(table, current, message, useLearned);
-    if (!table) return;
-    const update = (row: HTMLElement) => {
-      const info = table.classes.find(item => item.id === row.dataset.legendClass)!;
-      const input = row.querySelector<HTMLInputElement>('input[type=number]')!, box = row.querySelector<HTMLInputElement>('input[type=checkbox]')!;
-      const next = changedRule(info, input.value, box.checked, useLearned);
-      const error = container.querySelector<HTMLElement>('#legend-error')!;
-      if (next === 'invalid') { error.textContent = `通行系数须在 ${table.minFactor}–${table.maxFactor} 之间`; input.setAttribute('aria-invalid', 'true'); return false; }
-      error.textContent = ''; input.removeAttribute('aria-invalid');
-      current = cleanLegendRules([...current.filter(rule => rule.classId !== info.id), ...(next ? [next] : [])], table, useLearned);
-      onChange(current);
-      return true;
-    };
-    container.querySelectorAll<HTMLElement>('[data-legend-class]').forEach(row => {
-      const input = row.querySelector<HTMLInputElement>('input[type=number]')!, box = row.querySelector<HTMLInputElement>('input[type=checkbox]')!;
-      // Typing must not redraw the row under the cursor; leaving the field does.
-      input.oninput = () => { update(row); };
-      input.onchange = () => { if (update(row)) draw(); };
-      box.onchange = () => { if (update(row)) draw(); };
-    });
-    container.querySelector<HTMLButtonElement>('#legend-reset')!.onclick = () => { current = []; onChange(current); draw(); };
+  container.innerHTML = legendSettingsHtml(table, current, message, useLearned, shown);
+  if (!table) return;
+  const error = container.querySelector<HTMLElement>('#legend-error')!, reset = container.querySelector<HTMLButtonElement>('#legend-reset')!;
+  const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-legend-class]')).map(row => ({
+    row, info: table.classes.find(item => item.id === row.dataset.legendClass)!,
+    input: row.querySelector<HTMLInputElement>('input[type=number]')!, box: row.querySelector<HTMLInputElement>('input[type=checkbox]')!,
+  }));
+  type Row = typeof rows[number];
+  const ruleOf = (item: Row) => current.find(rule => rule.classId === item.info.id);
+  const effective = (item: Row) => ruleOf(item)?.factor ?? baselineFactor(item.info, useLearned);
+  /** `settle` also rewrites the number, which must not happen under the cursor. */
+  const show = (item: Row, settle: boolean) => {
+    const rule = ruleOf(item);
+    item.row.classList.toggle('changed', !!rule); item.row.classList.toggle('closed', !!rule?.forbidden);
+    item.box.checked = !!rule?.forbidden; item.input.disabled = item.box.checked;
+    if (settle) item.input.value = String(effective(item));
   };
-  draw();
+  /** The message sits under the row it is about; the list can be longer than a phone screen. */
+  const report = (preferred?: Row) => {
+    const wrong = preferred?.input.getAttribute('aria-invalid') ? preferred : rows.find(item => item.input.getAttribute('aria-invalid'));
+    if (!wrong) { error.textContent = ''; return; }
+    wrong.row.append(error);
+    error.textContent = `通行系数须在 ${table.minFactor}–${table.maxFactor} 之间，现仍按 ×${effective(wrong)} 规划。`;
+  };
+  const update = (item: Row, settle: boolean) => {
+    const next = changedRule(item.info, item.input.value, item.box.checked, useLearned);
+    if (next === 'invalid') { item.input.setAttribute('aria-invalid', 'true'); item.input.setAttribute('aria-describedby', 'legend-error'); report(item); return; }
+    item.input.removeAttribute('aria-invalid'); item.input.removeAttribute('aria-describedby');
+    const before = JSON.stringify(current);
+    current = cleanLegendRules([...current.filter(rule => rule.classId !== item.info.id), ...(next ? [next] : [])], table, useLearned);
+    show(item, settle); report();
+    reset.disabled = !current.length;
+    if (JSON.stringify(current) !== before) onChange(current);
+  };
+  for (const item of rows) {
+    item.input.oninput = () => update(item, false);
+    item.input.onchange = () => update(item, true);
+    item.box.onchange = () => update(item, true);
+    const eye = item.row.querySelector<HTMLButtonElement>('[data-legend-show]');
+    if (eye) eye.onclick = () => {
+      // One class at a time: the overlay answers "where is this ground".
+      const on = eye.getAttribute('aria-pressed') !== 'true';
+      for (const other of rows) other.row.querySelector('[data-legend-show]')?.setAttribute('aria-pressed', String(on && other === item));
+      onShow?.(on ? item.info.id : null);
+    };
+  }
+  reset.onclick = event => {
+    current = [];
+    for (const item of rows) { item.input.removeAttribute('aria-invalid'); item.input.removeAttribute('aria-describedby'); show(item, true); }
+    report();
+    // A disabled button cannot keep the focus. After Enter or Space (a click
+    // without a pointer) the keyboard goes on from the top of the list; a tap
+    // must not open the phone's keyboard.
+    if (event.detail === 0) rows[0]?.input.focus();
+    reset.disabled = true;
+    onChange(current);
+  };
 }

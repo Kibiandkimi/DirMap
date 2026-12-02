@@ -64,6 +64,7 @@ export class CampusMap {
   private walking = false;
   private overlays: ImageLayer<ImageStatic>[] = [];
   private terrain: ImageLayer<ImageStatic> | null = null;
+  private legendClass: ImageLayer<ImageStatic> | null = null;
   private elevation: ImageLayer<ImageStatic>[] = [];
   private placePreview: ImageLayer<ImageStatic> | null = null;
   private elevationKey = '';
@@ -156,6 +157,14 @@ export class CampusMap {
     if (!state?.extent || state.registrationStale || !visible) return;
     this.terrain = new ImageLayer({ source: new ImageStatic({ url: mapAssetUrl(state, 'terrain-warp.png'), imageExtent: state.extent, projection: 'EPSG:3857' }), opacity: .8, zIndex: 20 });
     this.map.addLayer(this.terrain);
+  }
+  /** One legend class of the sheet in a colour no class is printed in. */
+  setLegendClass(state: MapState | null, classId: string | null) {
+    if (this.legendClass) this.map.removeLayer(this.legendClass);
+    this.legendClass = null;
+    if (!state?.extent || state.registrationStale || !classId) return;
+    this.legendClass = new ImageLayer({ source: new ImageStatic({ url: mapAssetUrl(state, `legend/${encodeURIComponent(classId)}.png`), imageExtent: state.extent, projection: 'EPSG:3857' }), opacity: .75, zIndex: 21 });
+    this.map.addLayer(this.legendClass);
   }
   setRoutes(routes: Route[], selected: string | null = null) {
     this.routes.clear();

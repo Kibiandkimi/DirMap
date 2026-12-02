@@ -44,6 +44,19 @@ test('the panel lists only ground the sheet has, marks changes and names what st
   assert.match(html, /占可通行地面 &lt;1%|占可通行地面 <1%/);
   assert.match(html, /始终禁行：[\s\S]*水体/);
   assert.doesNotMatch(html, /橄榄绿/);
+  // The name stands alone beside the controls; what the class looks like runs underneath.
+  assert.match(html, /<span class="legend-name">浅绿植被<\/span>/);
+  assert.match(html, /<small class="legend-note">浅绿至中绿 · 占可通行地面 40%<button type="button" class="text-button legend-show" data-legend-show="green" aria-pressed="false">在图上显示<\/button><\/small>/);
+  assert.match(legendSettingsHtml(table, [], '', true, 'green'), /data-legend-show="green" aria-pressed="true"/);
+  assert.match(html, /data-legend-class="stairs"[\s\S]*?type="number"[^>]* disabled [\s\S]*?type="checkbox" checked/);
+  // The list of closed ground ends without a stray full stop after its last swatch.
+  assert.doesNotMatch(html, /<\/span>。/);
+  assert.match(html, /请到“通行核验”中打开原图修正通行区域。/);
+  const learned = legendSettingsHtml({ ...table, classes: table.classes.map(row => row.id === 'green'
+    ? { ...row, learned: { status: 'validated' as const, factor: 1.3, windows: 50, tracks: 5, regions: 2, defaultFactor: 1.5 } } : row) }, []);
+  assert.match(learned, /class="legend-note">[^<]*<span class="legend-learned">按轨迹学习 ×1.3（5 条轨迹、50 段/);
+  // Ground the sheet lacks has nothing to show on the map.
+  assert.doesNotMatch(legendSettingsHtml(table, [{ classId: 'lower', forbidden: true }]), /data-legend-show="lower"/);
   assert.match(legendSettingsHtml(null, []), /识别并配准地图后/);
   assert.match(legendSettingsHtml(table, []), /id="legend-reset" class="text-button" disabled/);
   // A rule for ground the sheet lacks is still shown, so it can be removed.
