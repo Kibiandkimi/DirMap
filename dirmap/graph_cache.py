@@ -65,6 +65,19 @@ def read(cache_key):
         return None
 
 
+def save(stream, **arrays):
+    """An .npz as NumPy reads it, deflated at the fastest level.
+
+    Half the time of building a first graph went into compressing this
+    file at the default level; the fastest one is 2.6 times quicker to
+    write, a tenth larger, and no slower to read.
+    """
+    with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as archive:
+        for name, array in arrays.items():
+            with archive.open(name+'.npy', 'w', force_zip64=True) as entry:
+                np.lib.format.write_array(entry, np.asanyarray(array), allow_pickle=False)
+
+
 def write(cache_key, graph):
     root = directory()
     if not np.array_equal(graph.weights.indices, graph.lengths.indices) or not np.array_equal(graph.weights.indptr, graph.lengths.indptr):
@@ -83,10 +96,10 @@ def write(cache_key, graph):
     temporary = tempfile.NamedTemporaryFile(dir=root, suffix='.tmp', delete=False)
     try:
         with temporary:
-            np.savez_compressed(temporary, metadata=json.dumps(metadata), pixels=graph.pixels, local=graph.local,
-                costs=graph.costs, owner=graph.owner, cell_sizes=graph.cell_sizes, closed_edits=graph.closed_edits,
-                indices=graph.weights.indices, indptr=graph.weights.indptr,
-                weights=graph.weights.data, lengths=graph.lengths.data, **extra)
+            save(temporary, metadata=json.dumps(metadata), pixels=graph.pixels, local=graph.local,
+                 costs=graph.costs, owner=graph.owner, cell_sizes=graph.cell_sizes, closed_edits=graph.closed_edits,
+                 indices=graph.weights.indices, indptr=graph.weights.indptr,
+                 weights=graph.weights.data, lengths=graph.lengths.data, **extra)
         Path(temporary.name).replace(root/(cache_key+'.npz'))
     finally:
         Path(temporary.name).unlink(missing_ok=True)
