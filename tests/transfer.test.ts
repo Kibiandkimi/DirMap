@@ -32,3 +32,20 @@ test('a place that does not borrow says why', () => {
   assert.equal(gradeText({ gradeLearned: false, gradeRange: [0, 0], transfer: { ...transfer, used: false, status: 'insufficient_data', reason: 'insufficient_data', validation: null } }),
     '坡度变化的独立记录不足，坡度仍用基础估计。');
 });
+
+test('the check is shown place by place, with the verdict in words', async () => {
+  const { transferTableHtml } = await import('../web/src/transfer.ts');
+  const grade = { status: 'validated', tracks: 41, observations: 2083, regions: 4, validation: transfer.validation,
+    heldOut: [{ regionId: 'a', observations: 1523, tracks: 37, priorError: .12852, transferError: .11606, changeFraction: -.0969, contradicts: false },
+      { regionId: 'b', observations: 131, tracks: 1, priorError: .10856, transferError: .11059, changeFraction: .0187, contradicts: false }] };
+  const html = transferTableHtml(grade, { a: '深圳大学粤海校区' });
+  assert.match(html, /逐个留出 4 个地区，误差降低 9.2%/);
+  assert.match(html, /<td>深圳大学粤海校区<\/td><td>37<\/td><td>1523<\/td><td>0.129<\/td><td>0.116<\/td><td>−9.7%<\/td>/);
+  assert.match(html, /<td>地形区域<\/td><td>1<\/td><td>131<\/td><td>0.109<\/td><td>0.111<\/td><td>\+1.9%<\/td>/);
+  assert.match(html, /结论：通过；记录不足的地区采用合并学到的坡度响应/);
+  assert.match(transferTableHtml({ ...grade, heldOut: [{ ...grade.heldOut[1], contradicts: true, changeFraction: .31 }] }, {}), /\+31%（明显不符，此地不采用）/);
+  assert.match(transferTableHtml({ ...grade, status: 'not_validated' }, {}), /未优于参考公式/);
+  assert.match(transferTableHtml({ ...grade, status: 'validated_in_one_place', validation: { ...transfer.validation!, method: 'leave_recordings_out', regions: 1 } }, {}), /按记录分组留出[\s\S]*只在一个地区内检验过/);
+  assert.equal(transferTableHtml(undefined, {}), '');
+  assert.equal(transferTableHtml({ ...grade, validation: null, heldOut: [] }, {}), '');
+});

@@ -31,3 +31,23 @@ export function gradeText(profile: GradeProfile): string {
     return `坡度变化的独立记录不足。其他地区的坡度响应${transfer.validation ? `在留出检验中未优于参考公式（${change(transfer.validation.changeFraction)}）` : '尚无法检验'}，坡度仍用基础估计。`;
   return '坡度变化的独立记录不足，坡度仍用基础估计。';
 }
+
+export interface GradeTransfer {
+  status: string; tracks: number; observations: number; regions: number;
+  validation?: TransferSummary['validation'];
+  heldOut: { regionId: string; observations: number; tracks: number; priorError: number; transferError: number; changeFraction: number; contradicts: boolean }[];
+}
+
+const escape = (text: string) => text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+
+/** The check behind a borrowed grade response, place by place. Empty when nothing was checked. */
+export function transferTableHtml(grade: GradeTransfer | undefined, names: Record<string, string>): string {
+  if (!grade?.validation || !grade.heldOut.length) return '';
+  const byPlace = grade.validation.method === 'leave_one_place_out';
+  const verdict = grade.status === 'not_validated' ? '未优于参考公式，各地区继续使用参考公式或本地学习结果'
+    : byPlace ? '通过；记录不足的地区采用合并学到的坡度响应' : '通过，但只在一个地区内检验过';
+  const rows = grade.heldOut.map(item => `<tr><td>${escape(names[item.regionId] ?? '地形区域')}</td><td>${item.tracks}</td><td>${item.observations}</td><td>${item.priorError.toFixed(3)}</td><td>${item.transferError.toFixed(3)}</td><td>${item.changeFraction <= 0 ? '−' : '+'}${percent(item.changeFraction)}${item.contradicts ? '（明显不符，此地不采用）' : ''}</td></tr>`).join('');
+  return `<details class="efficiency-records transfer-check"><summary>坡度响应的跨地区检验（${byPlace ? `逐个留出 ${grade.validation.regions} 个地区` : '按记录分组留出'}，${change(grade.validation.changeFraction)}）</summary>
+    <p>${byPlace ? '每一行：去掉这个地区重新学习，再预测它自己的记录。' : '只有一个地区有足够记录：把它的记录分成五组轮流留出。'}误差是同一配速阶段内对数配速的平均绝对残差，越小越好。结论：${verdict}。</p>
+    <table><thead><tr><th>${byPlace ? '留出的地区' : '地区'}</th><th>记录</th><th>移动片段</th><th>参考公式</th><th>迁移响应</th><th>变化</th></tr></thead><tbody>${rows}</tbody></table></details>`;
+}

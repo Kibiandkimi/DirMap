@@ -22,6 +22,7 @@ export interface HeightGrid extends HeightRegion {
 export interface HeightStatus {
   version: number; modelVersion: number; needsRebuild: boolean; builtAt?: number;
   tracks: HeightTrack[]; regions: HeightRegion[]; pointCount: number;
+  travelTransfer?: { grade: Record<string, import('./transfer').GradeTransfer> } | null;
   travelModels?: { regionId: string; profiles: Record<'foot' | 'bicycle', {
     tracks: number; observations: number; gradeLearned: boolean; corridorCount: number; status: string;
   }> }[];

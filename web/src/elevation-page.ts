@@ -1,6 +1,6 @@
 // Same stylesheet order as the course app, so the shared CSS chunk keeps
 // OpenLayers' defaults before this app's overrides.
-import { gradeText } from './transfer';
+import { gradeText, transferTableHtml } from './transfer';
 import 'ol/ol.css';
 import './style.css';
 import './elevation.css';
@@ -140,6 +140,7 @@ function drawTravel() {
     <div class="learning-metrics"><span><b>${records.length}</b>可用记录</span><span><b>${observations}</b>本区移动片段</span><span><b>${profile.corridorCount}</b>已学习路段</span><span><b>${minutes(records.reduce((sum, t) => sum + t.movingSec, 0))}</b>记录有效移动</span></div>
     <p>${!hasScope ? '有效时间与过滤信息见下方贡献详情。' : gradeText(profile)} 每个局部路段至少需要 3 条独立记录，同一记录反复经过不增加独立票数。</p>
     ${paces.length ? `<p>估计了 ${paces.length} 个配速阶段，基准速度 ${Math.min(...paces).toFixed(2)}–${Math.max(...paces).toFixed(2)} m/s。${profile.residualLogMad !== null ? `拟合后相对离散约 ${(Math.expm1(profile.residualLogMad) * 100).toFixed(0)}%（训练数据，非预测精度）。` : ''}</p>` : ''}
+    ${selectedTrack ? '' : transferTableHtml(status?.travelTransfer?.grade?.[activityMode(learningMode)], Object.fromEntries((status?.regions ?? []).map(r => [r.id, r.name])))}
     ${hasScope ? travelCharts(model, learningMode) : ''}
     ${records.length ? `<details class="efficiency-records"><summary>查看参与学习的记录及过滤数据</summary><table><thead><tr><th>记录</th><th>片段</th><th>停留剔除</th><th>无效时间 / 跳点</th></tr></thead><tbody>${records.map(t => `<tr><td><button class="text-button" data-inspect-track="${e(t.id)}">${e(status?.tracks.find(track => track.id === t.id)?.name ?? '轨迹')}</button></td><td>${t.regionObservations}</td><td>${minutes(t.stoppedSec)}</td><td>${t.rejectedPairs} 对</td></tr>`).join('')}</tbody></table></details>` : '<p>当前没有可用于这个模型的记录；没有时间或活动待确认的轨迹不会编造速度。</p>'}
     ${profile.corridors.length ? `<details class="efficiency-records"><summary>路段效率及支持记录数（${profile.corridorCount} 段）</summary><table><thead><tr><th>路段</th><th>相对效率</th><th>独立记录</th><th>移动片段</th></tr></thead><tbody>${profile.corridors.map((c, i) => `<tr><td>${i + 1}</td><td>${c.efficiency.toFixed(2)} 倍</td><td>${c.tracks}</td><td>${c.observations}</td></tr>`).join('')}</tbody></table></details>` : ''}`;
