@@ -76,13 +76,14 @@ def classify(costs, semantics, image=None):
         if paved is not None:
             result[free & paved] = code['paved']
     else:
-        hue, saturation, value = cv2.split(cv2.cvtColor(neutral(image), cv2.COLOR_BGR2HSV))
+        image = neutral(image)
+        hue, saturation, value = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2HSV))
         areal = free & ((pale if pale is not None else False) | (paved if paved is not None else False))
         # A canopy is an area. The grey print fringe of a black line is not,
         # and closing canopies must not narrow every gate by a pixel a side.
         result[areal & _solid((saturation < 25) & (value >= 196) & (value < 235), 5)] = code['lower']
         result[areal & (saturation < 12) & (value >= 235)] = code['white']
-        blue, green_channel, red = cv2.split(neutral(image))
+        blue, green_channel, red = cv2.split(image)
         if paved is not None:
             tan = areal & paved
             # The pale edge of a brown contour line has the tint of paving.
