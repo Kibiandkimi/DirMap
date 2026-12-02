@@ -90,3 +90,18 @@ def test_old_activity_specific_snapshots_keep_their_costs_and_original_hash(tmp_
     record = frozen['models'][0]
     assert travel.load(record, 'walk').profile['corridors'][0]['logFactor'] == pytest.approx(math.log(1.8))
     assert travel.load(record, 'run').profile == {}
+
+
+def test_courses_frozen_before_cross_place_transfer_keep_their_costs_and_hash(tmp_path, monkeypatch):
+    import hashlib
+    previous = 'foot-efficiency-corridor-v2'
+    assert previous in travel_model.READABLE and previous != travel.SCHEMA
+    base, graph, frozen = setup_model(tmp_path, monkeypatch, previous)
+    current_base, current, _ = setup_model(tmp_path, monkeypatch)
+    # Same learned corridor and grade response, read from an artifact of the earlier schema.
+    np.testing.assert_allclose(graph.weights.toarray(), current.weights.toarray())
+    assert graph.weights[0, 1] == pytest.approx(90)
+    assert graph.content_hash == hashlib.sha256((base.content_hash+frozen['revision']+previous).encode()).hexdigest()
+    assert travel.available(frozen) and not travel.load(frozen['models'][0], 'foot').profile.get('gradeTransferred')
+    with pytest.raises(ValueError, match='速度学习方法已更新'):
+        travel.attach(graph, base, {**frozen, 'schema': 'something-newer'})
