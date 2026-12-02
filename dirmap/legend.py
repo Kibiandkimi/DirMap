@@ -124,7 +124,9 @@ def neutral(image):
     gain = 255./np.maximum(np.median(paper, axis=0), 1.)
     if np.all(np.abs(gain-1) < .012) or gain.max() > 1.15:
         return image
-    return np.clip(image.astype(np.float32)*gain, 0, 255).astype(np.uint8)
+    # One table per channel: a 15-megapixel sheet is not copied as floating point.
+    tables = np.clip(np.arange(256)[None, :]*gain[:, None], 0, 255).astype(np.uint8)
+    return cv2.merge([cv2.LUT(channel, table) for channel, table in zip(cv2.split(image), tables)])
 
 
 def _solid(mask, size):

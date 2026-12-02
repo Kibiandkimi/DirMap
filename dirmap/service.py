@@ -785,7 +785,8 @@ def sheet_legend(state):
             Path(temporary.name).replace(path)
         finally:
             Path(temporary.name).unlink(missing_ok=True)
-        for old in sorted(directory.glob('*.npz'), key=lambda p: p.stat().st_mtime, reverse=True)[12:]:
+        # Small files; every registered sheet over a terrain region is read at each rebuild.
+        for old in sorted(directory.glob('*.npz'), key=lambda p: p.stat().st_mtime, reverse=True)[60:]:
             old.unlink(missing_ok=True)
     except OSError:
         pass  # a full scratch volume must not block a route
