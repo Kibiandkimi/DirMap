@@ -607,6 +607,48 @@ def legend_table(state):
     return table
 
 
+def legend_overlay(state, class_id):
+    """Where one legend class lies, as an image over the standard map.
+
+    The classes are derived, not drawn by anyone: before closing "white
+    ground" a teacher should be able to see what that covers on this sheet.
+    """
+    item = next((entry for entry in legend_rules.CLASSES if entry['id'] == class_id), None)
+    if item is None:
+        raise ValueError('图例类别不存在')
+    if not state.get('registration') or registration_stale(state):
+        raise ValueError('请先完成地图配准')
+    if state.get('terrainSchema') != TERRAIN_SCHEMA:
+        raise ValueError('通行识别规则已更新，请先更新通行识别')
+    terrain = store.artifact_path(state, 'terrain.npz')
+    key = hashlib.sha256(json.dumps([legend_rules.CLASSIFIER, state['sourceHash'], store.file_hash(terrain), state['registration'],
+                                     state['frame'], state['edits'], class_id], sort_keys=True).encode()).hexdigest()
+    directory = graph_cache.directory().parent/'legend-overlays'
+    path = directory/(key+'.png')
+    if path.exists():
+        return path
+    from .graph import apply_edits
+    classes, _ = sheet_legend(state)
+    with np.load(terrain) as artifact:
+        costs = artifact['costs']
+    ground, _ = apply_edits(costs, [edit for edit in state['edits'] if edit.get('surfaceId', 'ground') in ('ground', '*')])
+    mask = legend_rules.ground_classes(classes, costs, ground) == item['code']
+    del classes, costs, ground
+    image = np.zeros((*mask.shape, 4), np.uint8)
+    image[mask] = (214, 48, 232, 190)  # a colour no legend class is printed in
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = directory/(key+'.tmp.png')
+    try:
+        # The same display mesh, and so the same extent, as the sheet's own overlays.
+        warp_overlay(image, Registration.from_dict(state['registration']), temporary, frame=Frame.of(state), max_side=1000, nearest=True)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    for old in sorted(directory.glob('*.png'), key=lambda p: p.stat().st_mtime, reverse=True)[40:]:
+        old.unlink(missing_ok=True)
+    return path
+
+
 def legend_sheets(region):
     """Registered maps over a terrain region, finest first, from every workbench.
 

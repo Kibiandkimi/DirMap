@@ -112,3 +112,23 @@ def test_team_comparison_and_its_chosen_count_keep_the_rules(client):
     assert chosen['state'] == 'succeeded', chosen
     assert chosen['result']['request']['legend'] == [{'classId': 'green', 'forbidden': True}]
     assert chosen['result']['graphHash'] == result['graphHash']
+
+
+def test_a_class_can_be_shown_over_the_map(client):
+    import cv2
+    grass_map()
+    response = client.get('/assets/maps/szu-1/legend/green.png?v=1')
+    assert response.status_code == 200 and response.headers['content-type'] == 'image/png'
+    image = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_UNCHANGED)
+    assert image.shape[2] == 4
+    covered = image[..., 3] > 0
+    # The grass is 20 x 24 of the sheet's 41 x 41 pixels, in the west.
+    assert covered.mean() == pytest.approx(20*24/41**2, rel=.2)
+    columns = np.flatnonzero(covered.any(axis=0))
+    assert columns.max() < image.shape[1]*.7
+    assert client.get('/assets/maps/szu-1/legend/green.png?v=1').content == response.content
+    paved = cv2.imdecode(np.frombuffer(client.get('/assets/maps/szu-1/legend/paved.png').content, np.uint8), cv2.IMREAD_UNCHANGED)
+    assert not ((paved[..., 3] > 0) & covered).any()
+    assert client.get('/assets/maps/szu-1/legend/water.png').status_code == 422
+    assert client.get('/assets/maps/szu-1/legend/green.png?v=9').status_code == 409
+    assert client.get('/assets/maps/nothing/legend/green.png').status_code in (404, 422)

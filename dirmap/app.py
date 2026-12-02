@@ -923,6 +923,16 @@ def map_legend(asset_id: str):
     return service.legend_table(state)
 
 
+@app.get('/assets/maps/{asset_id}/legend/{class_id}.png')
+def map_legend_class(asset_id: str, class_id: str, v: int | None = None):
+    state = store.get_state(asset_id)
+    if not state:
+        raise HTTPException(404)
+    if v is not None and state['version'] != v:
+        raise HTTPException(409, '地图版本已更新，请刷新后查看叠层')
+    return FileResponse(service.legend_overlay(state, class_id), headers={'Cache-Control': 'no-cache'})
+
+
 @app.get('/api/jobs')
 def recent_jobs(request: Request, assetId: str | None = None):
     return request.app.state.jobs.recent(assetId, workspace=store.current_workspace())
