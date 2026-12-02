@@ -647,10 +647,13 @@ def expand_route(graph, bundle, order, frame=None):
                                   *[graph.surface_for_node(node) for node in path],
                                   bundle['endpoints'][b].get('surfaceId', 'ground')])
         node_ids.extend(path)
+        # Scalar indexing of a sparse matrix costs far more than the edge itself.
+        along = (np.asarray(graph.lengths[path[:-1], path[1:]]).ravel().tolist(),
+                 np.asarray(graph.weights[path[:-1], path[1:]]).ravel().tolist()) if len(path) > 1 else ((), ())
         for index, (u, v) in enumerate(zip(path, path[1:])):
             edge_ids.append([u, v])
-            distance += float(graph.lengths[u, v])
-            travel_weight += float(graph.weights[u, v])
+            distance += along[0][index]
+            travel_weight += along[1][index]
             portal = getattr(graph, 'portal_edges', {}).get((u, v))
             if portal:
                 transitions.append({'portalId': portal['id'], 'label': portal.get('label') or '换层入口',

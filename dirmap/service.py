@@ -907,6 +907,18 @@ def navigate_course(release, request):
                 'scope': '从当前位置到本队剩余点及终点的合法最短路；保持发布时的点位分配和访问顺序。'}
 
 
+def solver_share(limit, preparation):
+    """Seconds the optimiser gets out of a plan's budget.
+
+    On the largest sheets the point-to-point paths alone take most of a
+    five-second budget and left the optimiser a hundredth of a second: a
+    legal but barely improved course. It now keeps at least two fifths of
+    the budget (two seconds at most), even if the plan then takes a little
+    longer than the budget says.
+    """
+    return max(min(2., .4*limit), limit-preparation-.65)
+
+
 def saved_plan(asset_id, identifier):
     """Bind a stored plan to its immutable calculation and candidate."""
     with store.LOCK:
@@ -1021,7 +1033,7 @@ def plan_course(request, progress=lambda p, m: None, operation_id=None, auto_tea
     preparation_elapsed = time.perf_counter()-started
     # Graphs are prepared with the map. Include reloading and the point matrix
     # in the class's calculation budget; keep room to expand and save paths.
-    solver_budget = max(.01, request.get('timeLimitSec', 5)-preparation_elapsed-.65)
+    solver_budget = solver_share(request.get('timeLimitSec', 5), preparation_elapsed)
     comparison_to_save = None
     geometries = {}
     def expand_result(value):
@@ -1114,7 +1126,7 @@ def plan_course(request, progress=lambda p, m: None, operation_id=None, auto_tea
             attempted = not baseline['proof']['globalOptimalityProven']
             if attempted:
                 preparation_elapsed = time.perf_counter()-started
-                solver_budget = max(.01, request['timeLimitSec']-preparation_elapsed-.65)
+                solver_budget = solver_share(request['timeLimitSec'], preparation_elapsed)
                 progress(70, f'保持 {len(request["teams"])} 队，继续优化当前路线')
                 candidate = solve(bundle['matrix'], controls, request['teams'], request['mode'], request['objective'], solver_budget,
                     mandatory_ids=request.get('mandatoryControlIds'), mandatory_order=request.get('mandatoryOrder', False),
