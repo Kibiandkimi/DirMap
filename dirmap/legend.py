@@ -70,7 +70,7 @@ def classify(costs, semantics, image=None):
         if paved is not None:
             result[free & paved] = code['paved']
     else:
-        hue, saturation, value = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2HSV))
+        hue, saturation, value = cv2.split(cv2.cvtColor(neutral(image), cv2.COLOR_BGR2HSV))
         areal = free & ((pale if pale is not None else False) | (paved if paved is not None else False))
         # A canopy is an area. The grey print fringe of a black line is not,
         # and closing canopies must not narrow every gate by a pixel a side.
@@ -96,6 +96,35 @@ def classify(costs, semantics, image=None):
     stairs = costs == np.float32(1.7) if stairs is None else stairs & (costs == np.float32(1.7))
     result[free & stairs] = code['stairs']
     return absorb_strokes(result)
+
+
+def neutral(image):
+    """The sheet with its paper made white, so one scan's colour cast is not read as a legend colour.
+
+    A scanned or photographed sheet is rarely neutral: its white paper comes
+    out cream or bluish, and "white", "pale grey" and "paving tint" are told
+    apart by exactly such small differences. The paper is the commonest
+    bright, nearly colourless tone of a sheet; scaling each channel so that
+    it becomes white leaves a clean export untouched.
+    """
+    small = image[::4, ::4].reshape(-1, 3).astype(np.int16)
+    high, low = small.max(axis=1), small.min(axis=1)
+    # Paving tints and pale yellow differ by more than this between channels.
+    pale = small[(high >= .9*np.percentile(high, 99)) & (high-low <= 24)]
+    if len(pale) < .05*len(small):
+        return image  # no paper to judge by: a sheet printed edge to edge in colour
+    # The commonest pale tone, not their average: cream paving beside white
+    # paper must not pull the paper's colour toward itself.
+    tone = (pale >> 3).astype(np.int32)
+    tone = tone[:, 0]*1024+tone[:, 1]*32+tone[:, 2]
+    values, counts = np.unique(tone, return_counts=True)
+    paper = pale[tone == values[np.argmax(counts)]]
+    if len(paper) < .03*len(small):
+        return image
+    gain = 255./np.maximum(np.median(paper, axis=0), 1.)
+    if np.all(np.abs(gain-1) < .012) or gain.max() > 1.15:
+        return image
+    return np.clip(image.astype(np.float32)*gain, 0, 255).astype(np.uint8)
 
 
 def _solid(mask, size):

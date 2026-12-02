@@ -1,0 +1,215 @@
+{
+  "schema": "legend-coefficients-v1",
+  "scope": "本机已识别的图幅；类别由已存识别结果与原图颜色得出。受损副本只替换图像，识别结果不变，因此检验的是图例颜色规则本身，不是整条识别流程。一致率按可通行像素计。",
+  "sheets": [
+    {
+      "assetId": "szu-1",
+      "name": "深大定向图 1",
+      "sha256": "32dc67e75f88bcee67e3a5f7d56cd18e81d0f5172b9a6f518cd4bab71a4487cc",
+      "size": [
+        1649,
+        2176
+      ],
+      "shares": {
+        "paved": 0.2589,
+        "open": 0.0456,
+        "white": 0.5868,
+        "green": 0.0785,
+        "stairs": 0.0007,
+        "lower": 0.0219,
+        "other": 0.0076
+      },
+      "colours": {
+        "paved": "#f9e6d8",
+        "open": "#fed480",
+        "white": "#ffffff",
+        "green": "#a9f19b",
+        "stairs": "#f4e5d8",
+        "lower": "#d8d8d8",
+        "other": "#c09684"
+      },
+      "agreement": {
+        "jpeg55": 0.9773,
+        "jpeg35": 0.9699,
+        "halfSize": 0.9718,
+        "dim": 0.9993,
+        "creamPaper": 0.9989,
+        "bluishPaper": 0.9994
+      }
+    },
+    {
+      "assetId": "szu-2",
+      "name": "深大定向图 2",
+      "sha256": "dec799aba2b1904a6ceafbb589510086328663afeefa21dc91182690456fc3c6",
+      "size": [
+        986,
+        735
+      ],
+      "shares": {
+        "paved": 0.1879,
+        "open": 0.0362,
+        "white": 0.7029,
+        "green": 0.0546,
+        "stairs": 0.0001,
+        "lower": 0.0081,
+        "other": 0.0103
+      },
+      "colours": {
+        "paved": "#f3e5d8",
+        "open": "#fbd586",
+        "white": "#ffffff",
+        "green": "#abec9c",
+        "stairs": "#a5978c",
+        "lower": "#d7d8d6",
+        "other": "#b1aeb0"
+      },
+      "agreement": {
+        "jpeg55": 0.9641,
+        "jpeg35": 0.9605,
+        "halfSize": 0.9609,
+        "dim": 0.9978,
+        "creamPaper": 0.9964,
+        "bluishPaper": 0.9977
+      }
+    },
+    {
+      "assetId": "szu-3",
+      "name": "深大定向图 3",
+      "sha256": "28a4a358bf853003839c187e708e546e2bcea08bbddbc2601184c780907ac16b",
+      "size": [
+        2555,
+        2585
+      ],
+      "shares": {
+        "paved": 0.2311,
+        "open": 0.0315,
+        "white": 0.6191,
+        "green": 0.0525,
+        "stairs": 0.001,
+        "lower": 0.0326,
+        "other": 0.0321
+      },
+      "colours": {
+        "paved": "#efdcc6",
+        "open": "#fdd691",
+        "white": "#ffffff",
+        "green": "#6bb87f",
+        "stairs": "#eacdb6",
+        "lower": "#dad9da",
+        "other": "#95715f"
+      },
+      "agreement": {
+        "jpeg55": 0.9716,
+        "jpeg35": 0.9667,
+        "halfSize": 0.9756,
+        "dim": 0.9981,
+        "creamPaper": 0.9976,
+        "bluishPaper": 0.9974
+      }
+    },
+    {
+      "assetId": "upload-f4fd82f6605e",
+      "name": "微信图片_20261020091900_26_357",
+      "sha256": "068f178d909ed25fe54e051b107dd785a58642053ebcdda5ebbc6c509b07673e",
+      "size": [
+        3613,
+        4096
+      ],
+      "shares": {
+        "paved": 0.2473,
+        "open": 0.0469,
+        "white": 0.5961,
+        "green": 0.089,
+        "stairs": 0.0003,
+        "lower": 0.0159,
+        "other": 0.0046
+      },
+      "colours": {
+        "paved": "#f1d6c1",
+        "open": "#fecf7a",
+        "white": "#ffffff",
+        "green": "#65e34e",
+        "stairs": "#e2cebf",
+        "lower": "#d6d6d6",
+        "other": "#b29271"
+      },
+      "agreement": {
+        "jpeg55": 0.9842,
+        "jpeg35": 0.9769,
+        "halfSize": 0.977,
+        "dim": 0.9987,
+        "creamPaper": 0.9971,
+        "bluishPaper": 0.9984
+      }
+    },
+    {
+      "assetId": "upload-fbdc0f2cf044",
+      "name": "微信图片_20261020063336_70_501",
+      "sha256": "67db55e8b7249ae947a8e253aded172e343207b931432f622d407ceb74402bd8",
+      "size": [
+        3614,
+        4096
+      ],
+      "shares": {
+        "paved": 0.2233,
+        "open": 0.0495,
+        "white": 0.617,
+        "green": 0.0877,
+        "stairs": 0.0013,
+        "lower": 0.0178,
+        "other": 0.0034
+      },
+      "colours": {
+        "paved": "#f3d7c2",
+        "open": "#ffcf7a",
+        "white": "#ffffff",
+        "green": "#65e64e",
+        "stairs": "#ddc4b2",
+        "lower": "#d6d6d6",
+        "other": "#c2895b"
+      },
+      "agreement": {
+        "jpeg55": 0.9741,
+        "jpeg35": 0.9696,
+        "halfSize": 0.9783,
+        "dim": 0.9998,
+        "creamPaper": 0.9997,
+        "bluishPaper": 0.9982
+      }
+    },
+    {
+      "assetId": "upload-55496a067ba7",
+      "name": "大沙河公园 · 10月31日",
+      "sha256": "21800411acc7cc83220de66d1c31b7b33b9ac20d1bcff0da699ea9c45dc8d4b8",
+      "size": [
+        4096,
+        2789
+      ],
+      "shares": {
+        "paved": 0.106,
+        "open": 0.1048,
+        "white": 0.6469,
+        "green": 0.1316,
+        "stairs": 0.0,
+        "lower": 0.0008,
+        "other": 0.0099
+      },
+      "colours": {
+        "paved": "#f4dec9",
+        "open": "#ffcd62",
+        "white": "#ffffff",
+        "green": "#84ec71",
+        "lower": "#c8c8c9",
+        "other": "#ac2dcf"
+      },
+      "agreement": {
+        "jpeg55": 0.9882,
+        "jpeg35": 0.9857,
+        "halfSize": 0.9895,
+        "dim": 0.9997,
+        "creamPaper": 0.9994,
+        "bluishPaper": 0.9997
+      }
+    }
+  ]
+}

@@ -181,3 +181,22 @@ def test_upper_surfaces_and_portals_are_not_touched_by_ground_rules():
     closed = legend.apply(graph, classes, [{'classId': 'green', 'forbidden': True}])
     assert all(closed.edge_valid(a, b) for a, b in closed.portal_edges)
     assert closed.node_at([10, 20]) is None and closed.node_at([30, 10], surface_id='bridge') is not None
+
+
+def test_a_colour_cast_of_the_scan_does_not_change_the_classes():
+    costs = np.ones((60, 160), np.float32)
+    image = np.full((60, 160, 3), 255, np.uint8)
+    image[:, 40:80] = (120, 208, 253)     # yellow open land
+    image[:, 80:120] = (204, 222, 242)    # tan paving
+    image[:, 120:] = (216, 216, 216)      # light grey canopy
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    masks = {'paved': (hsv[..., 0] <= 30) & (hsv[..., 1] >= 12) & (hsv[..., 1] <= 110) & (hsv[..., 2] >= 205) & (hsv[..., 2] < 255),
+             'open_ground': np.ones(costs.shape, bool)}
+    clean = legend.classify(costs, masks, image)
+    for cast in ((.93, .98, 1.), (1., .97, .92), (.95, .95, .95)):   # cream paper, bluish paper, a dim scan
+        tinted = np.clip(image.astype(np.float32)*np.array(cast), 0, 255).astype(np.uint8)
+        assert (legend.classify(costs, masks, tinted) == clean).mean() > .99, cast
+    assert legend.neutral(image) is image
+    # A sheet with no paper showing is left as it is.
+    full = np.full((40, 40, 3), (120, 208, 253), np.uint8)
+    assert legend.neutral(full) is full
