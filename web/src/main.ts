@@ -14,7 +14,8 @@ import { numberingNotes } from './numbering';
 import { routePickerHtml } from './route-picker';
 import { showSheetPhotos, referencePhotoButton } from './sheet-photos';
 import { showContours } from './contours';
-import type { SheetPhoto, ContourReport } from './types';
+import type { SheetPhoto, ContourReport, LegendRule, LegendTable } from './types';
+import { bindLegendSettings, cleanLegendRules, closedLegendText, describeLegendRules, legendSummary } from './legend';
 import { teamComparisonHtml } from './team-comparison';
 import { canRefine, refinementHtml } from './plan-refinement';
 import { resultsCsv } from './class-results';
@@ -43,6 +44,7 @@ let missingPresetLabels: string[] = [];
 let customDrafts: Record<string, string> = {};
 let restoredTeams: PlanRequest['teams'] | null = null;
 let customMapTeam: string | null = null;
+let legendTable: LegendTable | null = null, legendRules: LegendRule[] = [], legendMessage = '';
 let startPixel: Pixel | null = null, finishPixel: Pixel | null = null;
 let startSurfaceId: string | null = null, finishSurfaceId: string | null = null;
 let anchors: Anchor[] = [];
@@ -195,6 +197,7 @@ $('objective').insertAdjacentHTML('beforeend', '<option value="min_distance">全
 $('objective').insertAdjacentHTML('afterend', '<div class="elevation-option"><label class="check-label"><input id="use-elevation" type="checkbox" checked>考虑上下坡</label><a class="text-link" href="/elevation" target="_blank" rel="noreferrer">共享地形 ↗</a><small>使用共享轨迹高程；无覆盖的路段暂不计坡度。</small></div>');
 $('group-preview').insertAdjacentHTML('beforebegin', '<div class="travel-option"><input id="travel-mode" type="hidden" value="foot"><strong>徒步通行效率 · 跑走均可</strong><label class="check-label"><input id="use-learned-speed" type="checkbox" checked>从轨迹学习耗时</label><small>合并步行、跑步和跑走交替的记录，学习相对通行效率；上方速度填写本队平地移动速度。</small></div>');
 if (!courseId && !groupCode) document.querySelector('.header-context')?.insertAdjacentHTML('beforeend', '<a class="text-link" href="/elevation">共享地形 ↗</a>');
+$('group-preview').insertAdjacentHTML('beforebegin', '<details class="legend-settings" id="legend-settings"><summary>图例通行系数与禁行 <span id="legend-summary" class="status-tag">按地图默认</span></summary><div id="legend-body"></div></details>');
 $('group-preview').insertAdjacentHTML('afterend', '<details class="auto-team-settings"><summary>按分队收益自动选择队数</summary><div class="form-grid"><label>每队至少几人<input id="auto-min-people" type="number" min="1" max="500" value="2"></label><label>最多比较几队<input id="auto-max-teams" type="number" min="1" max="30" value="30"></label><label>保留最佳改善收益 <span>%</span><input id="auto-gain" type="number" min="50" max="100" step="5" value="90"></label></div><p class="muted compact">比较允许的全部队数，选择达到收益目标的最少队数。沿用总人数、速度、出发间隔与当前优化目标。</p><button id="recommend-teams" class="soft-button wide">比较收益并自动分队</button><p id="auto-team-hint" class="muted compact"></p></details>');
 for (const id of ['auto-min-people', 'auto-max-teams', 'auto-gain']) $(id).oninput = () => { resetPlan(); persistRules(); };
 $('map-summary').insertAdjacentHTML('afterend', '<details class="job-history"><summary>处理记录与恢复</summary><p class="muted compact">刷新页面或服务重启后，可在这里接续原任务。</p><button id="refresh-jobs" class="text-button">刷新记录</button><div id="job-history-list"></div></details>');
@@ -452,6 +455,7 @@ function restorePlanFields(request: PlanRequest) {
   $<HTMLInputElement>('use-elevation').checked = request.useElevation !== false;
   $<HTMLInputElement>('use-learned-speed').checked = request.useLearnedSpeed !== false;
   $<HTMLInputElement>('travel-mode').value = 'foot';
+  legendRules = cleanLegendRules(request.legend, legendTable); renderLegend();
   mandatory = new Set(request.mandatoryControlIds ?? []); missingPresetLabels = [];
   $<HTMLInputElement>('mandatory-order').checked = request.mandatoryOrder ?? false;
   $<HTMLInputElement>('people').value = String(request.teams.reduce((total, team) => total + team.people, 0));
@@ -531,11 +535,40 @@ function restoreAutoTeamFields(settings: Pick<AutoTeamRequest, 'minPeoplePerTeam
   if (Number.isFinite(settings.targetGainFraction) && settings.targetGainFraction >= .5 && settings.targetGainFraction <= 1) $<HTMLInputElement>('auto-gain').value = String(settings.targetGainFraction * 100);
 }
 function persistRules() {
-  try { localStorage.setItem(rulesKey(), JSON.stringify({ mode: value('course-mode'), objective: value('objective'), useElevation: $<HTMLInputElement>('use-elevation').checked, useLearnedSpeed: $<HTMLInputElement>('use-learned-speed').checked, travelMode: value('travel-mode'), mandatory: [...mandatory], order: $<HTMLInputElement>('mandatory-order').checked, selected: state?.controls.filter(c => c.required).map(c => c.id), customDrafts, controlOrder: state?.controls.map(c => c.id), teamInputs: courseTeams(), autoTeams: { minPeoplePerTeam: number('auto-min-people'), maxTeams: number('auto-max-teams'), targetGainFraction: number('auto-gain') / 100 } })); }
+  try { localStorage.setItem(rulesKey(), JSON.stringify({ mode: value('course-mode'), objective: value('objective'), useElevation: $<HTMLInputElement>('use-elevation').checked, useLearnedSpeed: $<HTMLInputElement>('use-learned-speed').checked, travelMode: value('travel-mode'), legend: legendRules, mandatory: [...mandatory], order: $<HTMLInputElement>('mandatory-order').checked, selected: state?.controls.filter(c => c.required).map(c => c.id), customDrafts, controlOrder: state?.controls.map(c => c.id), teamInputs: courseTeams(), autoTeams: { minPeoplePerTeam: number('auto-min-people'), maxTeams: number('auto-max-teams'), targetGainFraction: number('auto-gain') / 100 } })); }
   catch { /* Planning still works if private mode prevents local preferences. */ }
+}
+/** The sheet's kinds of ground; a newer map choice discards a slower answer. */
+async function loadLegend() {
+  const id = activeId, version = state?.version;
+  legendTable = null; legendMessage = '';
+  if (!state?.registration) { renderLegend(); return; }
+  if (needsRecognitionUpdate()) { legendMessage = '更新识别与通行后，可在这里调整各类地面的通行系数。'; renderLegend(); return; }
+  renderLegend();
+  try {
+    const table = await api<LegendTable>(`/api/maps/${id}/legend`);
+    if (id !== activeId || version !== state?.version) return;
+    legendTable = table;
+  } catch (error) {
+    if (id !== activeId || version !== state?.version) return;
+    legendMessage = '暂时读不到这张图的图例类别：' + (error instanceof Error ? error.message : String(error));
+  }
+  legendRules = cleanLegendRules(legendRules, legendTable);
+  renderLegend();
+}
+function renderLegend() {
+  $('legend-summary').textContent = legendSummary(legendRules);
+  $('legend-summary').classList.toggle('success', !legendRules.length);
+  bindLegendSettings($('legend-body'), legendTable, legendRules, rules => {
+    legendRules = rules;
+    $('legend-summary').textContent = legendSummary(rules);
+    $('legend-summary').classList.toggle('success', !rules.length);
+    resetPlan(); persistRules();
+  }, legendMessage);
 }
 function initializeRules() {
   mandatory = new Set(); missingPresetLabels = [];
+  legendRules = [];
   customDrafts = {}; restoredTeams = null; customMapTeam = null;
   state?.controls.sort(compareControls);
   $<HTMLInputElement>('mandatory-order').checked = false;
@@ -548,6 +581,7 @@ function initializeRules() {
     const saved = JSON.parse(localStorage.getItem(rulesKey()) ?? 'null');
     if (saved && allowed.includes(saved.mode) && Array.isArray(saved.mandatory) && saved.mandatory.every((id: unknown) => typeof id === 'string')) {
       if (saved.autoTeams) restoreAutoTeamFields(saved.autoTeams);
+      legendRules = cleanLegendRules(saved.legend);
       $<HTMLInputElement>('use-elevation').checked = saved.useElevation !== false;
       $<HTMLInputElement>('use-learned-speed').checked = saved.useLearnedSpeed !== false;
       $<HTMLInputElement>('travel-mode').value = 'foot';
@@ -688,6 +722,7 @@ async function loadState(id: string, fit = true) {
   catch { /* Selection still works when local preferences cannot be stored. */ }
   activeId = id; state = next.processed ? next : null; fieldCheckPoints = []; campusMap.setFieldChecks([]); anchors = []; renderAnchors(); resetPlan(); startPixel = finishPixel = null; startSurfaceId = finishSurfaceId = null;
   initializeRules();
+  void loadLegend();
   campusMap.setEndpoint('start', null); campusMap.setEndpoint('finish', null); mapPicker.cancel(); $('map-action-hint').classList.add('hidden');
   $('pick-start').querySelector('span')!.textContent = '在地图选起点'; $('pick-finish').querySelector('span')!.textContent = '在地图选终点';
   const starts = state?.controls.filter(c => ['start', 'start_finish'].includes(c.role ?? '') && c.calibrated && c.state !== 'rejected') ?? [];
@@ -883,6 +918,8 @@ function showPlan(result: Plan) {
     $('route-results').insertAdjacentHTML('afterbegin', `<div id="mixed-coverage-result" class="notice-card"><strong>已验证混合覆盖</strong><p>每队均到访 ${ids.map(id => e(state?.controls.find(c => c.id === id)?.label ?? id)).join('、')}；其余 ${result.coverage.sharedControlIds.length} 个点均已分配。${result.coverage.mandatoryOrder ? '必到点按指定顺序访问。' : '集合顺序由规划统一安排。'}</p></div>`);
   }
   if (result.proof?.scope) $('route-results').insertAdjacentHTML('afterbegin', `<p class="muted compact">${e(result.proof.scope)}</p>`);
+  const legendText = describeLegendRules(result.request?.legend);
+  if (legendText) $('route-results').querySelector('.result-heading')?.insertAdjacentHTML('afterend', `<p id="legend-result" class="legend-result">本次图例设置：${e(legendText)}</p>`);
   const transitions = result.routes.flatMap(r => r.transitions ?? []);
   if (transitions.length) {
     const names = Object.fromEntries((result.surfaces ?? []).map(s => [s.id, s.label]));
@@ -1075,7 +1112,7 @@ function planInputs(): Omit<PlanRequest, 'teams' | 'customRoutes'> {
   return { assetId: activeId, version: state.version, controlIds, startPixel, finishPixel: finish, startSurfaceId,
     finishSurfaceId: $<HTMLInputElement>('return-start').checked ? startSurfaceId : finishSurfaceId,
     mode: value('course-mode'), objective: value('objective'), ...rules, timeLimitSec: number('solver-budget'), useElevation: $<HTMLInputElement>('use-elevation').checked,
-    useLearnedSpeed: $<HTMLInputElement>('use-learned-speed').checked, travelMode: value('travel-mode') as 'foot' };
+    useLearnedSpeed: $<HTMLInputElement>('use-learned-speed').checked, travelMode: value('travel-mode') as 'foot', legend: legendRules };
 }
 $('plan-button').onclick = () => task(async () => {
   const input = planInputs();
@@ -1344,6 +1381,8 @@ function renderStudent() {
   const surfaceNames = Object.fromEntries((plan?.surfaces ?? []).map(s => [s.id, s.label]));
   $('student-overview').insertAdjacentHTML('beforeend', elevationSummary(route, true, false) + speedSummary(route));
   if (route.transitions?.length) $('student-overview').insertAdjacentHTML('beforeend', `<div id="student-transitions" class="notice-card"><strong>按标记换层</strong>${route.transitions.map(t => `<p>${e(t.label)}：${e(surfaceNames[t.fromSurface])} → ${e(surfaceNames[t.toSurface])}</p>`).join('')}<p class="muted compact">道路在屏幕上重合不代表互通。换层后请确认当前位置层级。</p></div>`);
+  const closedGround = closedLegendText(plan?.request?.legend);
+  if (closedGround) $('student-overview').insertAdjacentHTML('beforeend', `<p id="student-legend">本课路线不经过：${e(closedGround)}。请按路线行进，不要抄近道穿越。</p>`);
   const requiredByAll = new Set(plan?.coverage?.mandatoryControlIds ?? []);
   if (plan?.coverage?.mandatoryControlIds.length) {
     const labels = [...requiredByAll].map(id => e(studentControls.find(c => c.id === id)?.label ?? id));

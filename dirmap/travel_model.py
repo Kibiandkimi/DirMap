@@ -342,8 +342,10 @@ class Predictor:
             result += grade_log_cost(clipped, self.profile['coefficients'])-grade_log_cost(clipped, prior)
         return result
 
-    def predict(self, starts, ends, grades, base_factors=None):
+    def predict(self, starts, ends, grades, base_factors=None, keep_base=None):
         local, supported, counts = self.local_effect(starts, ends)
+        if keep_base is not None:
+            supported = supported & ~np.asarray(keep_base, bool)
         base = np.ones(len(local)) if base_factors is None else np.asarray(base_factors)
         # Observed flat-ground costs replace the map's generic terrain factor;
         # multiplying both would count grass/stairs difficulty twice.

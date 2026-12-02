@@ -30,7 +30,8 @@ def available(frozen):
 
 def attach(base, state, frozen):
     graph = copy.copy(base)
-    graph.base_content_hash = base.content_hash
+    # A plan's legend coefficients sit between the map's graph and this one.
+    graph.base_content_hash = getattr(base, 'base_content_hash', base.content_hash)
     graph.elevation_snapshot = copy.deepcopy(frozen)
     graph.elevation_frame = Frame.of(state)
     graph.elevation_sampler = None

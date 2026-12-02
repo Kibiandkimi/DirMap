@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 import tempfile
+import zipfile
 
 import cv2
 import numpy as np
@@ -24,7 +25,7 @@ from .schedule import apply_schedule
 from .team_planning import recommend_teams
 from .ocr import label_controls
 from .registration import auto_register, extend_transfer_boundary, manual_register, recover_boundary_buildings, register_to_map, warp_overlay
-from . import store, graph_cache, comparisons, layers, sites, elevation, elevation_routing, travel
+from . import store, graph_cache, comparisons, layers, sites, elevation, elevation_routing, travel, legend as legend_rules
 from .protocol import ROUTING_SCHEMA
 from .images import read_map_image
 from .recognition import reconcile_controls
@@ -571,6 +572,35 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
     return state
 
 
+LEGEND_TABLES = {}
+
+
+def legend_table(state):
+    """Which legend classes the mapped ground has and how much of each."""
+    if state.get('terrainSchema') != TERRAIN_SCHEMA:
+        raise ValueError('通行识别规则已更新，请先更新通行识别')
+    key = store.current_workspace(), state['assetId'], state['version']
+    if key not in LEGEND_TABLES:
+        from .graph import apply_edits
+        classes, metadata = sheet_legend(state)
+        with np.load(store.artifact_path(state, 'terrain.npz')) as artifact:
+            costs = artifact['costs']
+            drawn = {kind: artifact[kind] for kind in ('building', 'water', 'vegetation', 'olive', 'paved', 'point_ink') if kind in artifact}
+        ground, _ = apply_edits(costs, [edit for edit in state['edits'] if edit.get('surfaceId', 'ground') in ('ground', '*')])
+        classes = legend_rules.ground_classes(classes, costs, ground)
+        area = None
+        if state.get('registration'):
+            # Only the printed map counts, as for routing; not the page around it.
+            reg = sheet_registration(state, drawn)
+            if getattr(reg, 'domain', None) is not None:
+                classes[np.asarray(reg.domain) == 0] = 0
+            area = float(abs(np.linalg.det(reg.affine[:, :2])))
+        while len(LEGEND_TABLES) >= 16:
+            LEGEND_TABLES.pop(next(iter(LEGEND_TABLES)))
+        LEGEND_TABLES[key] = legend_rules.table(classes, area, metadata['fixed'], metadata['colours'])
+    return copy.deepcopy(LEGEND_TABLES[key])
+
+
 def sheet_registration(state, semantics=None):
     """The saved fit continued over the whole sheet, for placing and routing.
 
@@ -610,7 +640,7 @@ def project_controls(state):
         control['calibrated'] = bool(valid)
 
 
-def get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=True, travel_mode='walk', measured_only=False):
+def get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=True, travel_mode='walk', measured_only=False, legend=None):
     # Same lock order as publication; keep terrain and state from the same
     # atomic processing commit while constructing a new cached graph.
     with store.LOCK, GRAPH_LOCK:
@@ -621,15 +651,35 @@ def get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=Tru
         current = store.get_state(state['assetId'])
         if current and current['version'] != state['version']:
             raise ValueError('地图已更新，请刷新后重试')
-        return _get_graph(state, use_elevation, elevation_snapshot, use_travel, travel_mode, measured_only)
+        return _get_graph(state, use_elevation, elevation_snapshot, use_travel, travel_mode, measured_only, legend)
 
 
-def _get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=True, travel_mode='walk', measured_only=False):
+def _get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=True, travel_mode='walk', measured_only=False, legend=None):
     asset_id = state['assetId']
     frozen = elevation_snapshot if elevation_snapshot is not None else elevation_routing.snapshot(state, use_elevation, use_travel, travel_mode)
     if elevation_snapshot is not None and not elevation_routing.available(frozen):
         raise ValueError('这份路线所用的地形或速度快照已不可用，请重新生成路线')
-    tag = frozen['revision'], frozen.get('gradeSchema'), (frozen.get('travel') or {}).get('revision'), (frozen.get('travel') or {}).get('mode')
+    rules = legend_rules.normalise(legend)
+    tag = (frozen['revision'], frozen.get('gradeSchema'), (frozen.get('travel') or {}).get('revision'), (frozen.get('travel') or {}).get('mode'),
+           legend_rules.revision(rules) if rules else None)
+    cached = load_base_graph(state, measured_only)
+    variants = cached['variants']
+    if tag not in variants:
+        # A course's frozen heights and the current shared terrain may both be
+        # in use; each variant only adds its own edge costs to the flat graph.
+        base = legend_rules.apply(cached['base'], ground_legend(state, cached), rules) if rules else cached['base']
+        graph = elevation_routing.attach(base, state, frozen)
+        graph = travel.attach(graph, base, frozen.get('travel'))
+        graph.access_resolver = AccessResolver(graph, cached['registration'], cached['semantics']) if cached['semantics'] else None
+        variants[tag] = graph
+        while len(variants) > 2:
+            variants.pop(next(iter(variants)))
+    return variants[tag]
+
+
+def load_base_graph(state, measured_only=False):
+    """The map's own graph with its recognised layers, built or read once."""
+    asset_id = state['assetId']
     cached = GRAPH_CACHE.get(graph_key(asset_id))
     if not cached or cached['version'] != state['version'] or cached['measuredOnly'] != measured_only:
         if not state.get('registration'):
@@ -654,17 +704,57 @@ def _get_graph(state, use_elevation=True, elevation_snapshot=None, use_travel=Tr
         GRAPH_CACHE.clear()
         cached = GRAPH_CACHE[graph_key(asset_id)] = {'version': state['version'], 'measuredOnly': measured_only, 'base': graph, 'registration': reg,
                                                       'semantics': semantics, 'variants': {}}
-    variants = cached['variants']
-    if tag not in variants:
-        # A course's frozen heights and the current shared terrain may both be
-        # in use; each variant only adds its own edge costs to the flat graph.
-        graph = elevation_routing.attach(cached['base'], state, frozen)
-        graph = travel.attach(graph, cached['base'], frozen.get('travel'))
-        graph.access_resolver = AccessResolver(graph, cached['registration'], cached['semantics']) if cached['semantics'] else None
-        variants[tag] = graph
-        while len(variants) > 2:
-            variants.pop(next(iter(variants)))
-    return variants[tag]
+    return cached
+
+
+def sheet_legend(state):
+    """Legend class of every pixel of the recognised sheet, and what the table shows.
+
+    Derived from the recognition already stored and the sheet's own colours;
+    kept beside the graphs, so a restart does not read the image again.
+    """
+    terrain = store.artifact_path(state, 'terrain.npz')
+    key = hashlib.sha256(json.dumps([legend_rules.SCHEMA, state['sourceHash'], store.file_hash(terrain),
+                                     state['width'], state['height']]).encode()).hexdigest()
+    directory = graph_cache.directory().parent/'legend'
+    path = directory/(key+'.npz')
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            return data['classes'], json.loads(str(data['metadata']))
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+        pass  # a lost scratch file is derived again
+    with np.load(terrain) as artifact:
+        costs = artifact['costs']
+        masks = {kind: artifact[kind] for kind in ('paved', 'open_ground', 'stairs', 'lower_level') if kind in artifact}
+        fixed = {item['id']: int(np.count_nonzero(artifact[item['id']])) for item in legend_rules.FIXED if item['id'] in artifact}
+    image = read_image(store.get_asset(state['assetId'])['path'], (state['width'], state['height']))
+    classes = legend_rules.classify(costs, masks, image)
+    metadata = {'colours': legend_rules.swatches(classes, image), 'fixed': fixed}
+    del image, costs, masks
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.NamedTemporaryFile(dir=directory, suffix='.tmp', delete=False)
+        try:
+            with temporary:
+                np.savez_compressed(temporary, classes=classes, metadata=json.dumps(metadata))
+            Path(temporary.name).replace(path)
+        finally:
+            Path(temporary.name).unlink(missing_ok=True)
+        for old in sorted(directory.glob('*.npz'), key=lambda p: p.stat().st_mtime, reverse=True)[12:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass  # a full scratch volume must not block a route
+    return classes, metadata
+
+
+def ground_legend(state, cached):
+    """The sheet's classes as this graph's ground has them, after teacher edits."""
+    if 'classes' not in cached:
+        classes, _ = sheet_legend(state)
+        with np.load(store.artifact_path(state, 'terrain.npz')) as artifact:
+            costs = artifact['costs']
+        cached['classes'] = legend_rules.ground_classes(classes, costs, cached['base'].costs)
+    return cached['classes']
 
 
 def navigate_course(release, request):
@@ -695,7 +785,7 @@ def navigate_course(release, request):
         # Courses published before shared heights keep their flat costs.
         measured_only = published.get('registrationScope') != 'sheet'
         graph = get_graph(state, elevation_snapshot=published.get('elevationSnapshot') or elevation_routing.snapshot(state, False),
-                          measured_only=measured_only)
+                          measured_only=measured_only, legend=published['request'].get('legend'))
         if graph.content_hash != published['graphHash']:
             raise ValueError('通行图已更新，请使用教师提供的新课程链接')
         reg = Registration.from_dict(state['registration']) if measured_only else sheet_registration(state)
@@ -747,7 +837,7 @@ def saved_plan(asset_id, identifier):
                 or plan.get('routingSchema') != saved['content']['routingSchema']):
             raise ValueError('原路线与保存的计算记录不一致，请重新生成')
         defaults = {'mandatoryControlIds': [], 'mandatoryOrder': False, 'customRoutes': [],
-                    'startSurfaceId': None, 'finishSurfaceId': None}
+                    'startSurfaceId': None, 'finishSurfaceId': None, 'legend': []}
         for key in ('assetId', 'controlIds', 'startPixel', 'finishPixel', 'mode', 'objective', *defaults):
             if request.get(key, defaults.get(key)) != original.get(key, defaults.get(key)):
                 raise ValueError('原路线的课程规则已变化，请重新生成')
@@ -780,7 +870,7 @@ def choose_team_count(payload, progress=lambda p, m: None, operation_id=None):
         raise ValueError('这次比较所用地图已更新，请重新比较')
     original = content['recommendation']['sourceRequest']
     request = {key: original[key] for key in ('assetId', 'controlIds', 'startPixel', 'finishPixel', 'startSurfaceId', 'finishSurfaceId',
-               'mode', 'objective', 'timeLimitSec', 'mandatoryControlIds', 'mandatoryOrder', 'useElevation', 'useLearnedSpeed', 'travelMode') if key in original}
+               'mode', 'objective', 'timeLimitSec', 'mandatoryControlIds', 'mandatoryOrder', 'useElevation', 'useLearnedSpeed', 'travelMode', 'legend') if key in original}
     request.update(version=payload['version'], teams=copy.deepcopy(candidate['teams']))
     return plan_course(request, progress, operation_id, selection={'saved': saved, 'payload': payload, 'candidate': candidate})
 
@@ -820,7 +910,7 @@ def plan_course(request, progress=lambda p, m: None, operation_id=None, auto_tea
     origin = selection['saved'] if selection else continuing['saved'] if continuing else None
     graph = get_graph(state, use_elevation=request.get('useElevation', True),
                       use_travel=request.get('useLearnedSpeed', True), travel_mode=request.get('travelMode', 'walk'),
-                      elevation_snapshot=(origin or {}).get('content', {}).get('elevationSnapshot'))
+                      elevation_snapshot=(origin or {}).get('content', {}).get('elevationSnapshot'), legend=request.get('legend'))
     reg = sheet_registration(state)
     progress(40, '计算必到点之间的合法最短路')
     frame = Frame.of(state)
@@ -895,7 +985,7 @@ def plan_course(request, progress=lambda p, m: None, operation_id=None, auto_tea
                                                  graph.content_hash, implementation_signature(), graph.elevation_snapshot)
         result['teamRecommendation'] = comparisons.public(comparison_to_save, len(chosen_teams), 'automatic')
         request = {key: request[key] for key in ('assetId', 'version', 'controlIds', 'startPixel', 'finishPixel', 'startSurfaceId', 'finishSurfaceId',
-                   'mode', 'objective', 'timeLimitSec', 'mandatoryControlIds', 'mandatoryOrder', 'useElevation', 'useLearnedSpeed', 'travelMode') if key in request}
+                   'mode', 'objective', 'timeLimitSec', 'mandatoryControlIds', 'mandatoryOrder', 'useElevation', 'useLearnedSpeed', 'travelMode', 'legend') if key in request}
         request['teams'] = chosen_teams
     elif selection:
         saved, candidate = selection['saved'], selection['candidate']

@@ -92,7 +92,16 @@ export interface PlanRequest {
   useElevation?: boolean;
   useLearnedSpeed?: boolean;
   travelMode?: 'foot' | 'walk' | 'run';
+  legend?: LegendRule[];
 }
+/** One kind of ground re-costed or closed for a single calculation. */
+export interface LegendRule { classId: string; factor?: number; forbidden?: boolean }
+export interface LegendClass {
+  id: string; label: string; symbol?: string; color: string; adjustable: boolean; pixels: number;
+  defaultFactor?: number; share?: number; areaM2?: number;
+  learned?: { factor: number; note: string };
+}
+export interface LegendTable { schema: string; minFactor: number; maxFactor: number; classes: LegendClass[]; editedPixels: number }
 export interface AutoTeamRequest extends Omit<PlanRequest, 'teams' | 'customRoutes'> {
   totalPeople: number; minPeoplePerTeam: number; maxTeams: number; speedMps: number;
   staggerSec: number; targetGainFraction: number;

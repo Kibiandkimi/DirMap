@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 from . import accounts, groups, photos, service, store, layers, memory, printing, progress, field_checks, sites, elevation, elevation_render, live_elevation, sheet, contours
+from . import legend as legend_rules
 from .geometry import Frame
 from .graph import ROUTING_SCHEMA
 from .jobs import JobQueue
@@ -84,6 +85,26 @@ class CustomRoute(Model):
     controlIds: list[str] = Field(min_length=1, max_length=60)
 
 
+class LegendRule(Model):
+    """One legend class re-costed or closed for a single calculation."""
+    classId: Literal['paved', 'open', 'white', 'green', 'stairs', 'lower', 'other']
+    factor: FiniteFloat | None = Field(default=None, ge=legend_rules.MIN_FACTOR, le=legend_rules.MAX_FACTOR)
+    forbidden: bool = False
+
+    @model_validator(mode='after')
+    def one_setting(self):
+        if self.forbidden == (self.factor is not None):
+            raise ValueError('每个图例类别须填写通行系数，或设为禁行')
+        return self
+
+
+def plan_payload(request):
+    """Stored and hashed form of a planning request: legend rules in canonical order."""
+    payload = request.model_dump()
+    payload['legend'] = legend_rules.normalise(payload['legend'])
+    return payload
+
+
 class PlanRequest(Model):
     assetId: str
     version: int = Field(ge=1)
@@ -102,9 +123,11 @@ class PlanRequest(Model):
     useElevation: bool = True
     useLearnedSpeed: bool = True
     travelMode: Literal['foot', 'walk', 'run'] = 'foot'
+    legend: list[LegendRule] = Field(default_factory=list, max_length=len(legend_rules.CLASSES))
 
     @model_validator(mode='after')
     def unique(self):
+        legend_rules.normalise([rule.model_dump() for rule in self.legend])
         if len(set(self.controlIds)) != len(self.controlIds):
             raise ValueError('目标点不能重复')
         if len({t.id for t in self.teams}) != len(self.teams):
@@ -138,6 +161,7 @@ class AutoTeamRequest(Model):
     useElevation: bool = True
     useLearnedSpeed: bool = True
     travelMode: Literal['foot', 'walk', 'run'] = 'foot'
+    legend: list[LegendRule] = Field(default_factory=list, max_length=len(legend_rules.CLASSES))
     totalPeople: int = Field(ge=1, le=500, strict=True)
     minPeoplePerTeam: int = Field(default=2, ge=1, le=500, strict=True)
     maxTeams: int = Field(default=30, ge=1, le=30, strict=True)
@@ -150,7 +174,7 @@ class AutoTeamRequest(Model):
     def valid_course(self):
         data = self.model_dump()
         fields = {key: data[key] for key in ('assetId', 'version', 'controlIds', 'startPixel', 'finishPixel', 'startSurfaceId', 'finishSurfaceId',
-                  'mode', 'mandatoryControlIds', 'mandatoryOrder', 'objective', 'timeLimitSec')}
+                  'mode', 'mandatoryControlIds', 'mandatoryOrder', 'objective', 'timeLimitSec', 'legend')}
         PlanRequest(**fields, teams=[{'id': 'comparison', 'people': self.totalPeople, 'speedMps': self.speedMps}])
         team_counts(self.totalPeople, self.minPeoplePerTeam, self.maxTeams, len(self.controlIds), self.mode, self.staggerSec)
         return self
@@ -890,6 +914,15 @@ def layer_candidates(asset_id: str):
     return layers.reference_candidates(state, service.reference(asset_id, state))
 
 
+@app.get('/api/maps/{asset_id}/legend')
+def map_legend(asset_id: str):
+    """The kinds of ground on this sheet and the coefficients a plan may change."""
+    state = store.get_state(asset_id)
+    if not state:
+        raise ValueError('请先识别地图')
+    return service.legend_table(state)
+
+
 @app.get('/api/jobs')
 def recent_jobs(request: Request, assetId: str | None = None):
     return request.app.state.jobs.recent(assetId, workspace=store.current_workspace())
@@ -1125,12 +1158,12 @@ def review(asset_id: str, request: ReviewRequest):
 def plan(request: PlanRequest, http_request: Request):
     # Requests with different constraints are different jobs. Do not dedupe
     # solely by map ID and accidentally return somebody else's route.
-    return submit_job(http_request, 'plan', request.assetId, request.model_dump())
+    return submit_job(http_request, 'plan', request.assetId, plan_payload(request))
 
 
 @app.post('/api/plans/auto-teams')
 def auto_teams(request: AutoTeamRequest, http_request: Request):
-    return submit_job(http_request, 'auto_teams', request.assetId, request.model_dump())
+    return submit_job(http_request, 'auto_teams', request.assetId, plan_payload(request))
 
 
 @app.post('/api/plans/choose-team-count')
@@ -1170,7 +1203,8 @@ def release(request: ReleaseRequest):
         frozen = plan.get('elevationSnapshot') or service.elevation_routing.snapshot(state, False)
         if not service.elevation_routing.available(frozen):
             raise ValueError('这份路线所用的共享地形快照已清理，请重新生成路线')
-        if service.get_graph(state, elevation_snapshot=frozen, measured_only=plan.get('registrationScope') != 'sheet').content_hash != plan['graphHash']:
+        if service.get_graph(state, elevation_snapshot=frozen, measured_only=plan.get('registrationScope') != 'sheet',
+                             legend=(plan.get('request') or {}).get('legend')).content_hash != plan['graphHash']:
             raise ValueError('通行算法已更新，请重新生成并核验路线')
         release_id = uuid.uuid4().hex
         site = sites.get(store.site_of(store.get_asset(request.assetId)))

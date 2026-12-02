@@ -354,7 +354,8 @@ class AccessResolver:
         x0, y0, x1, y1 = max(0, x-reach), max(0, y-reach), min(width, x+reach+1), min(height, y+reach+1)
         # Paving is preferred. White/yellow open ground on the same legal
         # network is also usable, e.g. the court side of a fenced boundary.
-        ground = (self.graph.costs[y0:y1, x0:x1] > 0) & (self.graph.costs[y0:y1, x0:x1] < 1.2)
+        # What kind of ground this is comes from the map, not from one plan's coefficients.
+        ground = (self.graph.costs[y0:y1, x0:x1] > 0) & (getattr(self.graph, 'terrain_costs', self.graph.costs)[y0:y1, x0:x1] < 1.2)
         if self.semantics.get('open_ground') is not None:
             ground &= self.semantics['open_ground'][y0:y1, x0:x1]
         # Require actual area support, not a single-pixel contour, a page

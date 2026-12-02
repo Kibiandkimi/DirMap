@@ -105,8 +105,12 @@ def load(record, mode):
         return _models[key]
 
 
-def edge_factors(graph, starts, ends, grades, base_factors):
-    """Integrate local costs along long shortcuts, including uncovered pieces."""
+def edge_factors(graph, starts, ends, grades, base_factors, fixed=None):
+    """Integrate local costs along long shortcuts, including uncovered pieces.
+
+    `fixed` marks edges whose ground the plan's legend settings re-costed:
+    a corridor learned on other days does not overrule today's coefficient.
+    """
     starts, ends = np.asarray(starts), np.asarray(ends)
     prior = travel_model.prior_for(getattr(graph, 'travel_snapshot', {}).get('mode', 'walk'))
     factors = np.asarray(base_factors)*np.exp(travel_model.grade_log_cost(grades, prior))
@@ -128,6 +132,7 @@ def edge_factors(graph, starts, ends, grades, base_factors):
         middle = (start_ll+end_ll)/2
         g = np.asarray(grades)[first:last][ids]
         base = np.asarray(base_factors)[first:last][ids]
+        held = None if fixed is None else np.asarray(fixed)[first:last][ids]
         values = base*np.exp(travel_model.grade_log_cost(g, prior))
         known, assigned = np.zeros(len(ids), bool), np.zeros(len(ids), bool)
         for predictor in predictors:
@@ -138,7 +143,7 @@ def edge_factors(graph, starts, ends, grades, base_factors):
             if not inside.any():
                 continue
             values[inside], known[inside], _ = predictor.predict(predictor.frame.to_local(start_ll[inside]),
-                predictor.frame.to_local(end_ll[inside]), g[inside], base[inside])
+                predictor.frame.to_local(end_ll[inside]), g[inside], base[inside], None if held is None else held[inside])
             assigned |= inside
         factors[first:last] = np.bincount(ids, values, minlength=len(a))/count
         coverage[first:last] = np.bincount(ids, known.astype(float), minlength=len(a))/count
@@ -166,6 +171,7 @@ def attach(graph, base, frozen):
         selected &= (graph.node_surfaces[starts] == ground) & (graph.node_surfaces[ends] == ground)
     indices = np.flatnonzero(selected)
     values = graph.weights.data.copy()
+    changed = getattr(base, 'legend_changed', None)
     for first in range(0, len(indices), 30000):
         idx = indices[first:first+30000]
         a, b, length = starts[idx], ends[idx], base.lengths.data[idx]
@@ -174,7 +180,7 @@ def attach(graph, base, frozen):
         if heights is not None:
             grades = np.clip((heights[b]-heights[a])/np.maximum(length, .01), -1., 1.)
         factors, _ = edge_factors(graph, graph.local[a], graph.local[b], grades,
-                                 base.weights.data[idx]/np.maximum(length, .01))
+                                 base.weights.data[idx]/np.maximum(length, .01), None if changed is None else changed[idx])
         values[idx] = np.where(length > .01, length*factors, values[idx])
     graph.weights = csr_matrix((values, base.weights.indices, base.weights.indptr), shape=base.weights.shape)
     graph.content_hash = hashlib.sha256((graph.content_hash+frozen['revision']+frozen['schema']).encode()).hexdigest()

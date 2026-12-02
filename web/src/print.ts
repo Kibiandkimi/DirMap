@@ -1,3 +1,4 @@
+import { closedLegendText } from './legend';
 import { escapeHtml as e, type Control, type Plan } from './types';
 import { elevationSummary } from './elevation-profile';
 
@@ -12,6 +13,7 @@ export function printSheets(course: { id: string; title: string; plan: Plan; con
   if (!routes.length) throw new Error('课程中没有这个队伍');
   const labels = new Map(course.controls.map(c => [c.id, c.label]));
   const meetings = new Set(course.plan.coverage?.mandatoryControlIds ?? []);
+  const closed = closedLegendText(course.plan.request?.legend);
   const sheets = routes.map(route => `<section class="print-sheet">
     <header><div><span class="eyebrow">DirMap · 定向越野课</span><h1>${e(course.title)} · ${e(route.teamId)}</h1></div>
       <p>${route.people} 人 · 全程 ${distance(route.distanceM)} · 预计 ${minutes(route.durationSec)}${route.departureSec ? ` · 开课后 ${minutes(route.departureSec)}出发` : ' · 统一出发'}</p>${elevationSummary(route, false, false)}</header>
@@ -20,7 +22,7 @@ export function printSheets(course: { id: string; title: string; plan: Plan; con
       const stop = route.stops?.find(s => s.controlId === id);
       return `<tr><td>${index + 1}</td><td>${e(labels.get(id) ?? id)}</td><td>${meetings.has(id) ? '全班必到，到齐后统一出发' : meetings.size ? '本队分担' : '目标'}</td><td>${stop ? `开课后 ${minutes(stop.arrivalSec)}` : ''}</td><td></td></tr>`;
     }).join('')}</tbody></table>
-    <p class="print-note">图中彩色线为建议路线，数字为本队到访顺序，三角形为起点、双圈为终点。路线依据教师核验的通行图，现场以实际地物和安全为准。</p>
+    <p class="print-note">图中彩色线为建议路线，数字为本队到访顺序，三角形为起点、双圈为终点。路线依据教师核验的通行图，现场以实际地物和安全为准。${closed ? `本课路线不经过：${e(closed)}。` : ''}</p>
   </section>`).join('');
   return `<div class="print-toolbar"><button id="print-now" class="primary-button">打印${routes.length > 1 ? `全部 ${routes.length} 队` : '本队路线'}</button>${course.superseded ? '<span class="danger">这份课程已被教师更新，请确认是否仍要使用旧路线。</span>' : '<span class="muted">每队一页，建议 A4 纵向。</span>'}</div>${sheets}`;
 }
