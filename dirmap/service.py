@@ -630,7 +630,7 @@ def legend_sheets(region):
                     if bbox[0] > east or bbox[2] < west or bbox[1] > north or bbox[3] < south:
                         continue
                     terrain = store.artifact_path(state, 'terrain.npz')
-                    key = hashlib.sha256(json.dumps([legend_rules.SCHEMA, state['sourceHash'], state['registration'],
+                    key = hashlib.sha256(json.dumps([legend_rules.CLASSIFIER, state['sourceHash'], state['registration'],
                                                      store.file_hash(terrain)], sort_keys=True).encode()).hexdigest()
                 except (OSError, ValueError, KeyError):
                     continue  # one unreadable project must not stop a shared rebuild
@@ -759,7 +759,7 @@ def sheet_legend(state):
     kept beside the graphs, so a restart does not read the image again.
     """
     terrain = store.artifact_path(state, 'terrain.npz')
-    key = hashlib.sha256(json.dumps([legend_rules.SCHEMA, state['sourceHash'], store.file_hash(terrain),
+    key = hashlib.sha256(json.dumps([legend_rules.CLASSIFIER, state['sourceHash'], store.file_hash(terrain),
                                      state['width'], state['height']]).encode()).hexdigest()
     directory = graph_cache.directory().parent/'legend'
     path = directory/(key+'.npz')

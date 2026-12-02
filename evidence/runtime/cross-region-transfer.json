@@ -6,7 +6,7 @@
   "timedTracks": 110,
   "regions": 4,
   "registeredSheets": 6,
-  "elapsedSec": 16.6,
+  "elapsedSec": 19.4,
   "grade": {
     "foot": {
       "status": "validated",
@@ -272,9 +272,25 @@
     },
     "green": {
       "defaultFactor": 1.5,
-      "windows": 10,
-      "tracks": 2,
-      "regions": 2,
+      "windows": 9,
+      "tracks": 1,
+      "regions": 1,
+      "status": "insufficient_data",
+      "factor": null
+    },
+    "green2": {
+      "defaultFactor": 1.5,
+      "windows": 0,
+      "tracks": 0,
+      "regions": 0,
+      "status": "insufficient_data",
+      "factor": null
+    },
+    "green3": {
+      "defaultFactor": 1.5,
+      "windows": 0,
+      "tracks": 0,
+      "regions": 0,
       "status": "insufficient_data",
       "factor": null
     },

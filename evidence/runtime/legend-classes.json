@@ -15,6 +15,8 @@
         "open": 0.0456,
         "white": 0.5868,
         "green": 0.0785,
+        "green2": 0.0,
+        "green3": 0.0,
         "stairs": 0.0007,
         "lower": 0.0219,
         "other": 0.0076
@@ -50,6 +52,8 @@
         "open": 0.0362,
         "white": 0.7029,
         "green": 0.0546,
+        "green2": 0.0,
+        "green3": 0.0,
         "stairs": 0.0001,
         "lower": 0.0081,
         "other": 0.0103
@@ -85,6 +89,8 @@
         "open": 0.0315,
         "white": 0.6191,
         "green": 0.0525,
+        "green2": 0.0,
+        "green3": 0.0,
         "stairs": 0.001,
         "lower": 0.0326,
         "other": 0.0321
@@ -120,6 +126,8 @@
         "open": 0.0469,
         "white": 0.5961,
         "green": 0.089,
+        "green2": 0.0,
+        "green3": 0.0,
         "stairs": 0.0003,
         "lower": 0.0159,
         "other": 0.0046
@@ -155,6 +163,8 @@
         "open": 0.0495,
         "white": 0.617,
         "green": 0.0877,
+        "green2": 0.0,
+        "green3": 0.0,
         "stairs": 0.0013,
         "lower": 0.0178,
         "other": 0.0034
@@ -186,10 +196,12 @@
         2789
       ],
       "shares": {
-        "paved": 0.106,
+        "paved": 0.1058,
         "open": 0.1048,
-        "white": 0.6469,
-        "green": 0.1316,
+        "white": 0.6468,
+        "green": 0.0242,
+        "green2": 0.0838,
+        "green3": 0.0239,
         "stairs": 0.0,
         "lower": 0.0008,
         "other": 0.0099
@@ -198,17 +210,19 @@
         "paved": "#f4dec9",
         "open": "#ffcd62",
         "white": "#ffffff",
-        "green": "#84ec71",
+        "green": "#c1f5b5",
+        "green2": "#84ec71",
+        "green3": "#37df18",
         "lower": "#c8c8c9",
         "other": "#ac2dcf"
       },
       "agreement": {
-        "jpeg55": 0.9882,
-        "jpeg35": 0.9857,
-        "halfSize": 0.9895,
+        "jpeg55": 0.9857,
+        "jpeg35": 0.9827,
+        "halfSize": 0.987,
         "dim": 0.9997,
-        "creamPaper": 0.9994,
-        "bluishPaper": 0.9997
+        "creamPaper": 0.9993,
+        "bluishPaper": 0.9996
       }
     }
   ]

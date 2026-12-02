@@ -87,7 +87,7 @@ class CustomRoute(Model):
 
 class LegendRule(Model):
     """One legend class re-costed or closed for a single calculation."""
-    classId: Literal['paved', 'open', 'white', 'green', 'stairs', 'lower', 'other']
+    classId: str = Field(min_length=1, max_length=20)
     factor: FiniteFloat | None = Field(default=None, ge=legend_rules.MIN_FACTOR, le=legend_rules.MAX_FACTOR)
     forbidden: bool = False
 

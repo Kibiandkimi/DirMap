@@ -200,3 +200,63 @@ def test_a_colour_cast_of_the_scan_does_not_change_the_classes():
     # A sheet with no paper showing is left as it is.
     full = np.full((40, 40, 3), (120, 208, 253), np.uint8)
     assert legend.neutral(full) is full
+
+
+def test_one_green_is_one_class_however_dark_it_is_printed_and_distinct_greens_are_separate():
+    rng = np.random.default_rng(3)
+    def greens(*parts, fringe=0, below=1.):
+        # Anti-aliased edges are every shade between paper and the full tone.
+        return np.concatenate([*[rng.normal(centre, .02, count) for centre, count in parts], rng.uniform(.02, below, fringe)]).clip(0, 1)
+    # The same symbol at 35% on one sheet and 68% on another, each with its pale print fringe.
+    assert legend.green_levels(greens((.35, 8000), fringe=1800, below=.33)) == []
+    assert legend.green_levels(greens((.68, 8000), fringe=3500, below=.66)) == []
+    three = legend.green_levels(greens((.27, 1500), (.52, 6000), (.87, 1600)))
+    assert len(three) == 2 and .3 < three[0] < .47 and .6 < three[1] < .82
+    two = legend.green_levels(greens((.3, 5000), (.8, 3000)))
+    assert len(two) == 1 and .4 < two[0] < .7
+    # A third green on a twentieth of the vegetation is not a class of its own.
+    assert len(legend.green_levels(greens((.27, 4500), (.52, 5000), (.87, 400)))) == 1
+    assert legend.green_levels(greens((.5, 300))) == []
+
+
+def test_a_sheet_with_three_greens_can_close_the_densest_alone():
+    costs = np.full((60, 180), 1.5, np.float32)
+    image = np.zeros((60, 180, 3), np.uint8)
+    image[:, :60] = (185, 244, 196)      # 30% green
+    image[:, 60:120] = (112, 234, 133)   # 60% green
+    image[:, 120:] = (25, 221, 57)       # full green
+    image[:4] = 255                      # paper
+    costs[:4] = 1.
+    classes = legend.classify(costs, {'paved': np.zeros(costs.shape, bool), 'open_ground': costs == 1.}, image)
+    code = {item['id']: item['code'] for item in legend.CLASSES}
+    assert [int(classes[30, x]) for x in (30, 90, 150)] == [code['green'], code['green2'], code['green3']]
+    graph = build_graph(costs, registration(180, 60), 'greens')
+    closed = legend.apply(graph, classes, [{'classId': 'green3', 'forbidden': True}, {'classId': 'green2', 'factor': 2.5}])
+    assert closed.cost_at([150, 30]) == 0 and closed.cost_at([90, 30]) == 2.5 and closed.cost_at([30, 30]) == 1.5
+    assert legend.describe([{'classId': 'green3', 'forbidden': True}, {'classId': 'green2', 'factor': 2.5}]) == '中绿植被 ×2.5、浓绿植被禁行'
+    # The same vegetation all in one print density stays the single class.
+    image[:, 60:] = (185, 244, 196)
+    single = legend.classify(costs, {'paved': np.zeros(costs.shape, bool), 'open_ground': costs == 1.}, image)
+    assert set(np.unique(single[4:])) == {code['green']}
+
+
+def test_a_contour_through_the_densest_green_is_not_a_path_once_that_green_is_closed():
+    costs = np.full((80, 180), 1.5, np.float32)
+    image = np.zeros((80, 180, 3), np.uint8)
+    image[:, :60] = (185, 244, 196)
+    image[:, 60:120] = (112, 234, 133)
+    image[:, 120:] = (25, 221, 57)
+    image[:4] = 255; costs[:4] = 1.
+    # A brown contour with a paler, greenish edge runs the length of the sheet.
+    image[39:41] = (40, 116, 188); costs[39:41] = 1.
+    image[38, 120:] = image[41, 120:] = (70, 190, 110)
+    masks = {'paved': np.zeros(costs.shape, bool), 'open_ground': np.zeros(costs.shape, bool)}
+    masks['open_ground'][:4] = True
+    classes = legend.classify(costs, masks, image)
+    code = {item['id']: item['code'] for item in legend.CLASSES}
+    assert set(np.unique(classes[34:46, 124:176])) == {code['green3']}
+    assert set(np.unique(classes[39:41, 64:116])) == {code['green2']} and set(np.unique(classes[39:41, 4:56])) == {code['green']}
+    graph = build_graph(costs, registration(180, 80), 'contour-greens')
+    closed = legend.apply(graph, classes, [{'classId': 'green3', 'forbidden': True}])
+    assert all(closed.cost_at([x, y]) == 0 for x in range(124, 176, 4) for y in range(34, 46))
+    assert closed.cost_at([90, 40]) > 0

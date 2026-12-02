@@ -19,6 +19,8 @@ from scipy.sparse.csgraph import connected_components
 from .graph import segment_pixels
 
 SCHEMA = 'legend-coefficients-v1'
+# How pixels are sorted into classes; part of every cached class raster's name.
+CLASSIFIER = 'sheet-colours-v4-green-levels'
 MIN_FACTOR, MAX_FACTOR = .5, 10.
 EDITED = 255
 
@@ -28,7 +30,11 @@ CLASSES = (
     {'id': 'paved', 'code': 1, 'label': '铺装地面与道路', 'symbol': '浅棕色铺装', 'default': 1., 'color': '#ecd4ac'},
     {'id': 'open', 'code': 2, 'label': '开阔地（黄色）', 'symbol': '黄色：草坪、空旷地', 'default': 1., 'color': '#ffd470'},
     {'id': 'white', 'code': 7, 'label': '白色区域', 'symbol': '白色：林地或未着色地面', 'default': 1., 'color': '#ffffff'},
-    {'id': 'green', 'code': 3, 'label': '浅绿植被', 'symbol': '浅绿至中绿：可通行植被', 'default': 1.5, 'color': '#b9e39a'},
+    {'id': 'green', 'code': 3, 'label': '浅绿植被', 'symbol': '绿色：可通行植被', 'default': 1.5, 'color': '#b9e39a'},
+    # Only on sheets printed in two or three distinct greens; the recogniser
+    # passes all of them at one cost, so that is their default here too.
+    {'id': 'green2', 'code': 8, 'label': '中绿植被', 'symbol': '较深的绿：规范中为难行植被', 'default': 1.5, 'color': '#86d970'},
+    {'id': 'green3', 'code': 9, 'label': '浓绿植被', 'symbol': '最深的绿：规范中多为不可通行植被，请对照现场', 'default': 1.5, 'color': '#3fc22a'},
     {'id': 'stairs', 'code': 4, 'label': '台阶', 'symbol': '台阶（短横纹）', 'default': 1.7, 'color': '#b48a5a'},
     {'id': 'lower', 'code': 5, 'label': '架空层与有顶通道', 'symbol': '灰白斜纹或浅灰', 'default': 1., 'color': '#d4d6da'},
     {'id': 'other', 'code': 6, 'label': '其他可通行地面', 'symbol': '未归入以上类别', 'default': 1., 'color': '#e6e6e6'},
@@ -76,6 +82,7 @@ def classify(costs, semantics, image=None):
         # and closing canopies must not narrow every gate by a pixel a side.
         result[areal & _solid((saturation < 25) & (value >= 196) & (value < 235), 5)] = code['lower']
         result[areal & (saturation < 12) & (value >= 235)] = code['white']
+        blue, green_channel, red = cv2.split(neutral(image))
         if paved is not None:
             tan = areal & paved
             # The pale edge of a brown contour line has the tint of paving.
@@ -90,7 +97,25 @@ def classify(costs, semantics, image=None):
         del hue, saturation, value, areal
     # The recogniser writes these two costs itself; no mask is kept for green.
     # Greenish fringes of blue north lines and of dark vegetation are strokes.
-    result[free & _solid(costs == np.float32(1.5), 3)] = code['green']
+    vegetation = free & _solid(costs == np.float32(1.5), 3)
+    result[vegetation] = code['green']
+    if image is not None and vegetation.any():
+        # How much green ink: 30%, 60% and 100% screens are different symbols.
+        density = np.zeros(costs.shape, np.float32)
+        density[vegetation] = 1-np.minimum(red[vegetation], blue[vegetation]).astype(np.float32)/np.maximum(green_channel[vegetation], 1)
+        levels = [(name, vegetation & _solid(density >= boundary, 3))
+                  for boundary, name in zip(green_levels(density[vegetation]), ('green2', 'green3'))]
+        for name, level in levels:
+            result[level] = code[name]
+        # A contour through dense green has a paler edge. Left as a lighter
+        # green it would be a path through the thicket once that is closed:
+        # line work and thin paler strips inside a darker green belong to it.
+        reach = int(np.clip(round(max(costs.shape)/700), 3, 6))
+        for name, level in reversed(levels):
+            lighter = free & ((result == code['other']) | (result == code['green']) | ((result == code['green2']) & (name == 'green3')))
+            filled = cv2.morphologyEx(level.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((2*reach+1, 2*reach+1), np.uint8)) > 0
+            result[lighter & filled] = code[name]
+        del density, blue, green_channel, red, levels
     if lower is not None:
         result[free & lower] = code['lower']
     stairs = costs == np.float32(1.7) if stairs is None else stairs & (costs == np.float32(1.7))
@@ -127,6 +152,43 @@ def neutral(image):
     # One table per channel: a 15-megapixel sheet is not copied as floating point.
     tables = np.clip(np.arange(256)[None, :]*gain[:, None], 0, 255).astype(np.uint8)
     return cv2.merge([cv2.LUT(channel, table) for channel, table in zip(cv2.split(image), tables)])
+
+
+def green_levels(density):
+    """Where one sheet's passable green divides into distinct printed greens: up to two boundaries.
+
+    The same light green is printed at 35% on one sheet and 68% on another,
+    so a fixed threshold would name it differently from sheet to sheet. Two
+    greens are different symbols only where one sheet shows both: separate
+    peaks of ink density with a clear gap between them.
+    """
+    histogram = np.histogram(density, bins=40, range=(0, 1))[0].astype(float)
+    if histogram.sum() < 2000:
+        return []
+    smooth = np.convolve(histogram/histogram.sum(), [.25, .5, .25], mode='same')
+    peaks = [i for i in range(40) if smooth[i] >= .01 and smooth[i] >= smooth[max(0, i-1)] and smooth[i] > smooth[min(39, i+1)]]
+    while len(peaks) > 1:
+        # Two neighbours without a real gap between them are one green and its print fringe.
+        gaps = [(float(smooth[a:b+1].min())/min(smooth[a], smooth[b]), index) for index, (a, b) in enumerate(zip(peaks, peaks[1:]))]
+        worst, index = max(gaps)
+        if worst <= .35 and len(peaks) <= 3:
+            break
+        a, b = peaks[index], peaks[index+1]
+        peaks.remove(a if smooth[a] < smooth[b] else b)
+    def valley(a, b):
+        # The middle of the gap: an empty stretch between two greens is all equally low.
+        lowest = np.flatnonzero(smooth[a:b+1] <= smooth[a:b+1].min()+1e-9)
+        return a+int(lowest[len(lowest)//2])
+    boundaries = [valley(a, b) for a, b in zip(peaks, peaks[1:])]
+    edges = [0, *boundaries, 40]
+    masses = [float(smooth[a:b].sum()) for a, b in zip(edges, edges[1:])]
+    # A green covering under a tenth of the vegetation is not a class of its own.
+    while boundaries and min(masses) < .1:
+        index = int(np.argmin(masses))
+        boundaries.pop(index if index < len(boundaries) and (index == 0 or masses[index+1] <= masses[index-1]) else index-1)
+        edges = [0, *boundaries, 40]
+        masses = [float(smooth[a:b].sum()) for a, b in zip(edges, edges[1:])]
+    return [boundary/40 for boundary in boundaries]
 
 
 def _solid(mask, size):
