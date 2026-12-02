@@ -329,22 +329,40 @@ html.print-page, html.print-page body { height: auto; overflow: auto; background
 .route-card > .route-elevation, .route-card > .route-speed { grid-column: 1 / -1; min-width: 0; }
 .place-choices { margin-top: 12px; } .place-choice { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px solid #e3eadb; font-size: 10px; color: #5f7655; } .place-choice span { margin-right: auto; } .place-choice .soft-button { padding: 6px 9px; }
 .legend-settings { margin: 12px 0; padding: 12px; border: 1px solid #dbe3d8; border-radius: 10px; }
-.legend-settings summary { cursor: pointer; font-size: 13px; font-weight: 600; color: #315b43; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.legend-settings summary .status-tag { font-weight: 500; }
-.legend-rows { display: grid; gap: 2px; margin: 4px 0; }
-.legend-row { display: grid; grid-template-columns: 18px minmax(0,1fr) 78px auto; align-items: center; gap: 8px; padding: 7px 6px; border-radius: 8px; }
+/* The summary stays a list item so it keeps its disclosure triangle, like the other folded settings. */
+.legend-settings summary { cursor: pointer; font-size: 13px; font-weight: 600; line-height: 22px; color: #315b43; }
+.legend-settings summary::after { content: ''; display: block; clear: both; }
+.legend-settings summary .status-tag { float: right; margin-left: 8px; font-weight: 500; line-height: 14px; }
+.legend-rows { display: grid; gap: 2px; margin: 4px -6px; }
+.legend-row { display: grid; grid-template-columns: 16px minmax(0,1fr) auto auto; align-items: center; gap: 1px 8px; padding: 6px; border-radius: 8px; }
 .legend-row.changed { background: #fcf7eb; }
+.legend-row.closed { background: #fbf0ea; }
 .legend-row.closed .legend-name { color: #a2553a; }
 .legend-swatch { display: inline-block; width: 16px; height: 16px; border-radius: 4px; border: 1px solid #c9d2c1; flex: 0 0 16px; }
-.legend-name { font-size: 12px; color: #3d5a45; min-width: 0; }
-.legend-name small { display: block; font-size: 10px; color: #8a9980; line-height: 1.5; }
-.legend-name .text-button { padding: 0; font-size: 10px; text-decoration: underline; }
-.legend-factor { display: flex; align-items: center; gap: 4px; font-size: 10px; color: #8a9980; }
-.legend-factor input { padding: 6px 6px; font-size: 12px; text-align: right; }
-.legend-factor input[aria-invalid=true] { border-color: #c8703f; }
+.legend-name { font-size: 12px; color: #3d5a45; min-width: 0; overflow-wrap: anywhere; }
+.legend-note { grid-column: 2 / -1; font-size: 10px; color: #8a9980; line-height: 1.5; overflow-wrap: anywhere; }
+.legend-note .text-button { padding: 0; font-size: 10px; text-decoration: underline; }
+.legend-factor { display: flex; align-items: center; gap: 4px; font-size: 10px; color: #8a9980; white-space: nowrap; }
+.legend-factor input { width: 52px; padding: 6px; font-size: 12px; text-align: right; }
+.legend-factor input:disabled { background: #f3f4ee; color: #a9b2a3; }
+.legend-factor input[aria-invalid=true] { border-color: #c8703f; box-shadow: 0 0 0 3px #f0c9b04d; }
 .legend-forbid { white-space: nowrap; }
+.legend-row.closed .legend-forbid { color: #a2553a; font-weight: 600; }
+.legend-error { margin: 0; font-size: 10px; line-height: 1.6; }
+.legend-error:empty { display: none; }
+.legend-row > .legend-error { grid-column: 2 / -1; }
 .legend-actions { display: flex; justify-content: flex-end; }
 .legend-fixed { display: inline-flex; align-items: center; gap: 4px; margin-right: 8px; white-space: nowrap; }
 .legend-fixed .legend-swatch { width: 10px; height: 10px; flex-basis: 10px; border-radius: 3px; }
-.legend-result { margin: 8px 0 0; padding: 7px 10px; border-radius: 7px; background: #fcf7eb; border: 1px solid #ead8b8; color: #8a6a3a; font-size: 11px; }
-@media (max-width:720px) { .legend-row { grid-template-columns: 18px minmax(0,1fr) 72px; } .legend-forbid { grid-column: 2 / -1; min-height: 32px; } .legend-factor input { min-height: 40px; font-size: 14px; } }
+.legend-fixed-note { display: block; }
+.legend-result { margin: 8px 0 0; padding: 7px 10px; border-radius: 7px; background: #fcf7eb; border: 1px solid #ead8b8; color: #8a6a3a; font-size: 11px; line-height: 1.6; }
+/* Phones in either orientation, as for the rest of the sidebar: finger-sized controls. */
+@media (max-width:720px), (max-width:1000px) and (max-height:540px) {
+  .legend-settings summary { min-height: 36px; line-height: 36px; }
+  .legend-settings summary .status-tag { margin-top: 9px; line-height: 10px; }
+  .legend-name { font-size: 13px; } .legend-note { font-size: 11px; }
+  .legend-factor input { width: 62px; min-height: 40px; }
+  .legend-forbid { min-height: 40px; padding: 0 2px; font-size: 13px; }
+  .legend-forbid input[type=checkbox] { width: 18px; height: 18px; flex-basis: 18px; }
+  .legend-actions .text-button { min-height: 36px; font-size: 12px; }
+}
