@@ -398,3 +398,30 @@ test('a sheet that changes while its table is still being read does not leave th
   await expect.poll(() => answered).toBe(4);
   await expect(factor(page, 'paved')).toHaveValue('1.4');
 });
+
+test('a row shows where its ground lies on the map, one class at a time, without touching the rules', async ({ page }) => {
+  await openMap(page);
+  await openPanel(page);
+  const show = (id: string) => row(page, id).locator('[data-legend-show]');
+  const overlay = (id: string) => page.waitForResponse(r => new URL(r.url()).pathname === `/assets/maps/${MAP}/legend/${id}.png`, { timeout: 30000 });
+  await expect(show('green')).toHaveAttribute('aria-pressed', 'false');
+  const [green] = await Promise.all([overlay('green'), show('green').click()]);
+  expect(green.status()).toBe(200);
+  expect(green.headers()['content-type']).toBe('image/png');
+  await expect(show('green')).toHaveAttribute('aria-pressed', 'true');
+  // Showing another class replaces the first.
+  const [paved] = await Promise.all([overlay('paved'), show('paved').click()]);
+  expect(paved.status()).toBe(200);
+  await expect(show('paved')).toHaveAttribute('aria-pressed', 'true');
+  await expect(show('green')).toHaveAttribute('aria-pressed', 'false');
+  // Looking does not change the rules or withdraw a plan.
+  await expect(chip(page)).toHaveText('按地图默认');
+  expect(await storedLegend(page) ?? []).toEqual([]);
+  await show('paved').click();
+  await expect(show('paved')).toHaveAttribute('aria-pressed', 'false');
+  // A coefficient typed while a class is shown leaves the overlay on.
+  await show('green').click();
+  await factor(page, 'green').fill('3'); await factor(page, 'green').press('Tab');
+  await expect(show('green')).toHaveAttribute('aria-pressed', 'true');
+  await expect(chip(page)).toHaveText('已调整 1 项');
+});
