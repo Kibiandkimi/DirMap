@@ -132,3 +132,14 @@ def test_a_class_can_be_shown_over_the_map(client):
     assert client.get('/assets/maps/szu-1/legend/water.png').status_code == 422
     assert client.get('/assets/maps/szu-1/legend/green.png?v=9').status_code == 409
     assert client.get('/assets/maps/nothing/legend/green.png').status_code in (404, 422)
+
+
+def test_app_shell_and_service_worker_revalidate_on_reload(client):
+    from dirmap.app import DIST
+    if not DIST.exists():
+        pytest.skip('built web/dist not present')
+    for path in ('/', '/index.html', '/sw.js'):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert 'no-cache' in response.headers.get('cache-control', '')
+

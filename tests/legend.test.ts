@@ -26,6 +26,12 @@ test('rules are cleaned into the order and form the server stores', () => {
     { classId: 'footpath', factor: 1.2 }, { classId: 'semi_open', factor: 1 }, { classId: 'earth_bank', factor: 2 }]);
   assert.deepEqual(symbols, [{ classId: 'footpath', factor: 1.2 }, { classId: 'undergrowth', factor: 2.5 }, { classId: 'earth_bank', forbidden: true }]);
   assert.equal(describeLegendRules(symbols), '小径 ×1.2、矮植被 ×2.5、土崖（土坎）禁行');
+  // An adjustable class introduced by the server still works even before a client reloads its bundle.
+  const future: LegendTable = { ...table, classes: [...table.classes,
+    { id: 'marsh', label: '沼泽', color: '#6cc3ec', defaultFactor: 2.5, adjustable: true, pixels: 120, share: .05 }] };
+  assert.deepEqual(cleanLegendRules([{ classId: 'marsh', factor: 4 }], future), [{ classId: 'marsh', factor: 4 }]);
+  assert.deepEqual(cleanLegendRules([{ classId: 'marsh', forbidden: true }], future), [{ classId: 'marsh', forbidden: true }]);
+  assert.equal(describeLegendRules([{ classId: 'marsh', forbidden: true }], future), '沼泽禁行');
 });
 
 test('a row turns into a rule, back into the default, or an error', () => {

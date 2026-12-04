@@ -25,25 +25,32 @@ export function baselineFactor(row: Pick<LegendClass, 'defaultFactor' | 'learned
 /** The rules a request carries: valid, in a fixed order, without values the plan would use anyway. */
 export function cleanLegendRules(rules: unknown, table?: LegendTable | null, useLearned = true): LegendRule[] {
   if (!Array.isArray(rules)) return [];
-  const defaults = { ...DEFAULTS, ...Object.fromEntries((table?.classes ?? []).filter(c => c.adjustable).map(c => [c.id, baselineFactor(c, useLearned)])) };
+  const adjustable = (table?.classes ?? []).filter(c => c.adjustable);
+  const allowed = new Set([...ORDER, ...adjustable.map(c => c.id)]);
+  const order = [...ORDER, ...adjustable.map(c => c.id).filter(id => !(id in LEGEND_LABELS))];
+  const defaults = { ...DEFAULTS, ...Object.fromEntries(adjustable.map(c => [c.id, baselineFactor(c, useLearned)])) };
   const chosen = new Map<string, LegendRule>();
   for (const rule of rules as LegendRule[]) {
-    if (!rule || typeof rule.classId !== 'string' || !(rule.classId in LEGEND_LABELS) || chosen.has(rule.classId)) continue;
+    if (!rule || typeof rule.classId !== 'string' || !allowed.has(rule.classId) || chosen.has(rule.classId)) continue;
     if (rule.forbidden === true) { chosen.set(rule.classId, { classId: rule.classId, forbidden: true }); continue; }
     const factor = round(Number(rule.factor));
     if (!Number.isFinite(factor) || factor < LEGEND_MIN || factor > LEGEND_MAX || factor === defaults[rule.classId]) continue;
     chosen.set(rule.classId, { classId: rule.classId, factor });
   }
-  return ORDER.filter(id => chosen.has(id)).map(id => chosen.get(id)!);
+  return order.filter(id => chosen.has(id)).map(id => chosen.get(id)!);
 }
 
-export function describeLegendRules(rules: LegendRule[] | undefined): string {
-  return cleanLegendRules(rules).map(rule => rule.forbidden ? `${LEGEND_LABELS[rule.classId]}禁行` : `${LEGEND_LABELS[rule.classId]} ×${rule.factor}`).join('、');
+function labelOf(classId: string, table?: LegendTable | null): string {
+  return LEGEND_LABELS[classId] ?? table?.classes.find(c => c.id === classId)?.label ?? classId;
+}
+
+export function describeLegendRules(rules: LegendRule[] | undefined, table?: LegendTable | null): string {
+  return cleanLegendRules(rules, table).map(rule => rule.forbidden ? `${labelOf(rule.classId, table)}禁行` : `${labelOf(rule.classId, table)} ×${rule.factor}`).join('、');
 }
 
 /** What a student has to know: the ground this course was told to stay off. */
-export function closedLegendText(rules: LegendRule[] | undefined): string {
-  return cleanLegendRules(rules).filter(rule => rule.forbidden).map(rule => LEGEND_LABELS[rule.classId]).join('、');
+export function closedLegendText(rules: LegendRule[] | undefined, table?: LegendTable | null): string {
+  return cleanLegendRules(rules, table).filter(rule => rule.forbidden).map(rule => labelOf(rule.classId, table)).join('、');
 }
 
 /** One row's rule after the teacher changed its number or its checkbox. */

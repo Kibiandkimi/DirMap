@@ -45,10 +45,10 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
   await self.clients.claim();
 })()));
 
-async function limitedFetch(request, limitMs = 4000) {
+async function limitedFetch(request, limitMs = 4000, init = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), limitMs);
-  try { return await fetch(request, { signal: controller.signal }); }
+  try { return await fetch(request, { ...init, signal: controller.signal }); }
   finally { clearTimeout(timer); }
 }
 
@@ -100,7 +100,8 @@ self.addEventListener('fetch', event => {
   const request = event.request, url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
   if (request.mode === 'navigate') {
-    event.respondWith(limitedFetch(request).catch(async () => (await caches.open(SHELL)).match('/index.html')));
+    event.respondWith(limitedFetch(request.url, 4000, { cache: 'no-cache', credentials: 'same-origin' })
+      .catch(async () => (await caches.open(SHELL)).match('/index.html')));
   } else if (RELEASE.test(url.pathname) || REFERENCE.test(url.pathname) || ['/api/health', '/api/reference'].includes(url.pathname)) {
     event.respondWith(freshJSON(request));
   } else if (RELIEF.test(url.pathname)) {

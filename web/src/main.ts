@@ -939,7 +939,7 @@ function showPlan(result: Plan) {
     $('route-results').insertAdjacentHTML('afterbegin', `<div id="mixed-coverage-result" class="notice-card"><strong>已验证混合覆盖</strong><p>每队均到访 ${ids.map(id => e(state?.controls.find(c => c.id === id)?.label ?? id)).join('、')}；其余 ${result.coverage.sharedControlIds.length} 个点均已分配。${result.coverage.mandatoryOrder ? '必到点按指定顺序访问。' : '集合顺序由规划统一安排。'}</p></div>`);
   }
   if (result.proof?.scope) $('route-results').insertAdjacentHTML('afterbegin', `<p class="muted compact">${e(result.proof.scope)}</p>`);
-  const legendText = describeLegendRules(result.request?.legend);
+  const legendText = describeLegendRules(result.request?.legend, legendTable);
   if (legendText) $('route-results').querySelector('.result-heading')?.insertAdjacentHTML('afterend', `<p id="legend-result" class="legend-result">本次图例设置：${e(legendText)}</p>`);
   const transitions = result.routes.flatMap(r => r.transitions ?? []);
   if (transitions.length) {

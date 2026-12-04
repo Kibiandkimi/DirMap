@@ -425,3 +425,36 @@ test('a row shows where its ground lies on the map, one class at a time, without
   await expect(show('green')).toHaveAttribute('aria-pressed', 'true');
   await expect(chip(page)).toHaveText('已调整 1 项');
 });
+
+test('newly added symbol classes accept coefficients and closures and survive reload', async ({ page }) => {
+  await openMap(page);
+  await openPanel(page);
+  await factor(page, 'footpath').fill('1.3');
+  await factor(page, 'footpath').blur();
+  await expect(factor(page, 'footpath')).toHaveValue('1.3');
+  await expect(row(page, 'footpath')).toHaveClass(/changed/);
+  await factor(page, 'semi_open').fill('1.4');
+  await factor(page, 'semi_open').blur();
+  await expect(factor(page, 'semi_open')).toHaveValue('1.4');
+  await forbid(page, 'undergrowth').check();
+  await expect(forbid(page, 'undergrowth')).toBeChecked();
+  await expect(factor(page, 'undergrowth')).toBeDisabled();
+  await forbid(page, 'earth_bank').check();
+  await expect(forbid(page, 'earth_bank')).toBeChecked();
+  await expect(factor(page, 'earth_bank')).toBeDisabled();
+  await expect(chip(page)).toHaveText('已调整 4 项');
+  const expected = [
+    { classId: 'footpath', factor: 1.3 },
+    { classId: 'semi_open', factor: 1.4 },
+    { classId: 'undergrowth', forbidden: true },
+    { classId: 'earth_bank', forbidden: true },
+  ];
+  expect(await storedLegend(page)).toEqual(expected);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await openPanel(page);
+  await expect(factor(page, 'footpath')).toHaveValue('1.3');
+  await expect(factor(page, 'semi_open')).toHaveValue('1.4');
+  await expect(forbid(page, 'undergrowth')).toBeChecked();
+  await expect(forbid(page, 'earth_bank')).toBeChecked();
+  expect(await storedLegend(page)).toEqual(expected);
+});

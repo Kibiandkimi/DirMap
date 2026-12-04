@@ -1518,6 +1518,15 @@ def export(asset_id: str):
 
 DIST = store.ROOT/'web'/'dist'
 if DIST.exists():
+    @app.get('/')
+    @app.get('/index.html')
+    def index_page():
+        return FileResponse(DIST/'index.html', headers={'Cache-Control': 'no-cache'})
+
+    @app.get('/sw.js')
+    def service_worker():
+        return FileResponse(DIST/'sw.js', media_type='application/javascript', headers={'Cache-Control': 'no-cache'})
+
     @app.get('/elevation')
     @app.get('/elevation/')
     def elevation_page():
