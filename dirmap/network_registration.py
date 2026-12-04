@@ -125,21 +125,27 @@ def registration_footprint(image):
 
 
 
-def thin(mask):
-    """Zhang-Suen thinning, with the two deletion rules in small lookup tables."""
+def _build_thin_tables():
     codes = np.arange(256, dtype=np.uint16)
     p = [(codes >> i) & 1 for i in range(8)]
     neighbours = sum(p)
     transitions = sum((p[i] == 0) & (p[(i+1) % 8] == 1) for i in range(8))
     common = (neighbours >= 2) & (neighbours <= 6) & (transitions == 1)
-    tables = [common & (p[0]*p[2]*p[4] == 0) & (p[2]*p[4]*p[6] == 0),
-              common & (p[0]*p[2]*p[6] == 0) & (p[0]*p[4]*p[6] == 0)]
-    kernel = np.array([[128, 1, 2], [64, 0, 4], [32, 16, 8]], np.uint16)
+    return (common & (p[0]*p[2]*p[4] == 0) & (p[2]*p[4]*p[6] == 0),
+            common & (p[0]*p[2]*p[6] == 0) & (p[0]*p[4]*p[6] == 0))
+
+
+_THIN_TABLES = _build_thin_tables()
+_THIN_KERNEL = np.array([[128, 1, 2], [64, 0, 4], [32, 16, 8]], np.uint16)
+
+
+def thin(mask):
+    """Zhang-Suen thinning, with the two deletion rules in small lookup tables."""
     result = (mask > 0).astype(np.uint8)
     for _ in range(120):
         changed = False
-        for table in tables:
-            neighbourhood = cv2.filter2D(result, cv2.CV_16U, kernel, borderType=cv2.BORDER_CONSTANT)
+        for table in _THIN_TABLES:
+            neighbourhood = cv2.filter2D(result, cv2.CV_16U, _THIN_KERNEL, borderType=cv2.BORDER_CONSTANT)
             remove = (result > 0) & table[neighbourhood]
             changed |= bool(remove.any())
             result[remove] = 0

@@ -2,11 +2,16 @@ import type { LegendClass, LegendRule, LegendTable } from './types';
 
 /** Names for a stored plan, which has no table of its sheet any more. */
 export const LEGEND_LABELS: Record<string, string> = {
-  paved: '铺装地面与道路', open: '开阔地（黄色）', white: '白色区域', green: '浅绿植被', green2: '中绿植被', green3: '浓绿植被',
-  stairs: '台阶', lower: '架空层与有顶通道', other: '其他可通行地面',
+  paved: '铺装地面与道路', footpath: '小径', open: '开阔地（黄色）', semi_open: '稀树空旷地', white: '白色区域',
+  undergrowth: '矮植被', green: '浅绿植被', green2: '中绿植被', green3: '浓绿植被',
+  earth_bank: '土崖（土坎）', stairs: '台阶', lower: '架空层与有顶通道', other: '其他可通行地面',
 };
 const ORDER = Object.keys(LEGEND_LABELS);
-const DEFAULTS: Record<string, number> = { paved: 1, open: 1, white: 1, green: 1.5, green2: 1.5, green3: 1.5, stairs: 1.7, lower: 1, other: 1 };
+const DEFAULTS: Record<string, number> = {
+  paved: 1, footpath: 1, open: 1, semi_open: 1, white: 1,
+  undergrowth: 1.5, green: 1.5, green2: 1.5, green3: 1.5,
+  earth_bank: 2, stairs: 1.7, lower: 1, other: 1,
+};
 export const LEGEND_MIN = .5, LEGEND_MAX = 10;
 
 const escape = (text: string) => text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));

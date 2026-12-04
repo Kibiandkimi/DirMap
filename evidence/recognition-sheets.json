@@ -375,7 +375,7 @@
      "62"
     ],
     "contours": 95,
-    "blockedFraction": 0.4255
+    "blockedFraction": 0.4221
    }
   },
   {
@@ -753,7 +753,7 @@
      "62"
     ],
     "contours": 133,
-    "blockedFraction": 0.5419
+    "blockedFraction": 0.5394
    }
   },
   {
@@ -1621,7 +1621,7 @@
     "cards": {},
     "cardsOnTheirTarget": [],
     "contours": 69,
-    "blockedFraction": 0.2506
+    "blockedFraction": 0.2472
    }
   },
   {

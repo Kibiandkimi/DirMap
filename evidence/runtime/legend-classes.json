@@ -11,32 +11,39 @@
         2176
       ],
       "shares": {
-        "paved": 0.2589,
-        "open": 0.0456,
-        "white": 0.5868,
-        "green": 0.0785,
+        "paved": 0.2571,
+        "footpath": 0.0099,
+        "open": 0.0439,
+        "semi_open": 0.0018,
+        "white": 0.5785,
+        "undergrowth": 0.0083,
+        "green": 0.0684,
         "green2": 0.0,
         "green3": 0.0,
+        "earth_bank": 0.0024,
         "stairs": 0.0007,
         "lower": 0.0219,
-        "other": 0.0076
+        "other": 0.0073
       },
       "colours": {
         "paved": "#f9e6d8",
         "open": "#fed480",
+        "semi_open": "#fad482",
         "white": "#ffffff",
+        "undergrowth": "#b7f4a8",
         "green": "#a9f19b",
+        "earth_bank": "#cd9660",
         "stairs": "#f4e5d8",
         "lower": "#d8d8d8",
-        "other": "#c09684"
+        "other": "#c09685"
       },
       "agreement": {
-        "jpeg55": 0.9773,
-        "jpeg35": 0.9699,
-        "halfSize": 0.9718,
-        "dim": 0.9993,
-        "creamPaper": 0.9989,
-        "bluishPaper": 0.9994
+        "jpeg55": 0.9621,
+        "jpeg35": 0.9511,
+        "halfSize": 0.9549,
+        "dim": 0.9982,
+        "creamPaper": 0.9985,
+        "bluishPaper": 0.9979
       }
     },
     {
@@ -48,12 +55,16 @@
         735
       ],
       "shares": {
-        "paved": 0.1879,
-        "open": 0.0362,
+        "paved": 0.1878,
+        "footpath": 0.0,
+        "open": 0.0359,
+        "semi_open": 0.0,
         "white": 0.7029,
+        "undergrowth": 0.0,
         "green": 0.0546,
         "green2": 0.0,
         "green3": 0.0,
+        "earth_bank": 0.0004,
         "stairs": 0.0001,
         "lower": 0.0081,
         "other": 0.0103
@@ -63,17 +74,18 @@
         "open": "#fbd586",
         "white": "#ffffff",
         "green": "#abec9c",
+        "earth_bank": "#ad8d65",
         "stairs": "#a5978c",
         "lower": "#d7d8d6",
         "other": "#b1aeb0"
       },
       "agreement": {
-        "jpeg55": 0.9641,
-        "jpeg35": 0.9605,
-        "halfSize": 0.9609,
-        "dim": 0.9978,
-        "creamPaper": 0.9964,
-        "bluishPaper": 0.9977
+        "jpeg55": 0.9635,
+        "jpeg35": 0.9596,
+        "halfSize": 0.9605,
+        "dim": 0.996,
+        "creamPaper": 0.9961,
+        "bluishPaper": 0.9967
       }
     },
     {
@@ -85,12 +97,16 @@
         2585
       ],
       "shares": {
-        "paved": 0.2311,
-        "open": 0.0315,
-        "white": 0.6191,
-        "green": 0.0525,
+        "paved": 0.2268,
+        "footpath": 0.0015,
+        "open": 0.0297,
+        "semi_open": 0.0052,
+        "white": 0.6182,
+        "undergrowth": 0.0001,
+        "green": 0.0523,
         "green2": 0.0,
         "green3": 0.0,
+        "earth_bank": 0.0004,
         "stairs": 0.001,
         "lower": 0.0326,
         "other": 0.0321
@@ -98,19 +114,22 @@
       "colours": {
         "paved": "#efdcc6",
         "open": "#fdd691",
+        "semi_open": "#f6d698",
         "white": "#ffffff",
+        "undergrowth": "#73b280",
         "green": "#6bb87f",
+        "earth_bank": "#cda678",
         "stairs": "#eacdb6",
         "lower": "#dad9da",
         "other": "#95715f"
       },
       "agreement": {
-        "jpeg55": 0.9716,
-        "jpeg35": 0.9667,
-        "halfSize": 0.9756,
-        "dim": 0.9981,
-        "creamPaper": 0.9976,
-        "bluishPaper": 0.9974
+        "jpeg55": 0.9641,
+        "jpeg35": 0.9592,
+        "halfSize": 0.9694,
+        "dim": 0.9972,
+        "creamPaper": 0.9958,
+        "bluishPaper": 0.9964
       }
     },
     {
@@ -122,32 +141,39 @@
         4096
       ],
       "shares": {
-        "paved": 0.2473,
-        "open": 0.0469,
-        "white": 0.5961,
-        "green": 0.089,
+        "paved": 0.2332,
+        "footpath": 0.0044,
+        "open": 0.0414,
+        "semi_open": 0.0183,
+        "white": 0.5923,
+        "undergrowth": 0.0087,
+        "green": 0.0806,
         "green2": 0.0,
         "green3": 0.0,
+        "earth_bank": 0.0004,
         "stairs": 0.0003,
-        "lower": 0.0159,
+        "lower": 0.0158,
         "other": 0.0046
       },
       "colours": {
         "paved": "#f1d6c1",
-        "open": "#fecf7a",
+        "open": "#ffcf7a",
+        "semi_open": "#f3d594",
         "white": "#ffffff",
+        "undergrowth": "#a2e692",
         "green": "#65e34e",
+        "earth_bank": "#c8915c",
         "stairs": "#e2cebf",
         "lower": "#d6d6d6",
         "other": "#b29271"
       },
       "agreement": {
-        "jpeg55": 0.9842,
-        "jpeg35": 0.9769,
-        "halfSize": 0.977,
-        "dim": 0.9987,
-        "creamPaper": 0.9971,
-        "bluishPaper": 0.9984
+        "jpeg55": 0.9723,
+        "jpeg35": 0.9622,
+        "halfSize": 0.9664,
+        "dim": 0.9957,
+        "creamPaper": 0.9948,
+        "bluishPaper": 0.9956
       }
     },
     {
@@ -159,32 +185,39 @@
         4096
       ],
       "shares": {
-        "paved": 0.2233,
-        "open": 0.0495,
-        "white": 0.617,
-        "green": 0.0877,
+        "paved": 0.2174,
+        "footpath": 0.0018,
+        "open": 0.0423,
+        "semi_open": 0.0172,
+        "white": 0.6076,
+        "undergrowth": 0.0093,
+        "green": 0.0815,
         "green2": 0.0,
         "green3": 0.0,
+        "earth_bank": 0.0006,
         "stairs": 0.0013,
-        "lower": 0.0178,
+        "lower": 0.0176,
         "other": 0.0034
       },
       "colours": {
         "paved": "#f3d7c2",
         "open": "#ffcf7a",
+        "semi_open": "#fed07c",
         "white": "#ffffff",
+        "undergrowth": "#a0ee8e",
         "green": "#65e64e",
+        "earth_bank": "#d88949",
         "stairs": "#ddc4b2",
         "lower": "#d6d6d6",
         "other": "#c2895b"
       },
       "agreement": {
-        "jpeg55": 0.9741,
-        "jpeg35": 0.9696,
-        "halfSize": 0.9783,
-        "dim": 0.9998,
-        "creamPaper": 0.9997,
-        "bluishPaper": 0.9982
+        "jpeg55": 0.9711,
+        "jpeg35": 0.9663,
+        "halfSize": 0.9793,
+        "dim": 0.9988,
+        "creamPaper": 0.9995,
+        "bluishPaper": 0.9973
       }
     },
     {
@@ -196,12 +229,16 @@
         2789
       ],
       "shares": {
-        "paved": 0.1058,
-        "open": 0.1048,
-        "white": 0.6468,
-        "green": 0.0242,
-        "green2": 0.0838,
-        "green3": 0.0239,
+        "paved": 0.1019,
+        "footpath": 0.0009,
+        "open": 0.1007,
+        "semi_open": 0.0075,
+        "white": 0.6429,
+        "undergrowth": 0.008,
+        "green": 0.0215,
+        "green2": 0.0827,
+        "green3": 0.023,
+        "earth_bank": 0.0001,
         "stairs": 0.0,
         "lower": 0.0008,
         "other": 0.0099
@@ -209,20 +246,23 @@
       "colours": {
         "paved": "#f4dec9",
         "open": "#ffcd62",
+        "semi_open": "#f8c875",
         "white": "#ffffff",
+        "undergrowth": "#89e475",
         "green": "#c1f5b5",
         "green2": "#84ec71",
         "green3": "#37df18",
+        "earth_bank": "#cb6a1e",
         "lower": "#c8c8c9",
         "other": "#ac2dcf"
       },
       "agreement": {
-        "jpeg55": 0.9857,
-        "jpeg35": 0.9827,
-        "halfSize": 0.987,
-        "dim": 0.9997,
-        "creamPaper": 0.9993,
-        "bluishPaper": 0.9996
+        "jpeg55": 0.9693,
+        "jpeg35": 0.9681,
+        "halfSize": 0.9858,
+        "dim": 0.9989,
+        "creamPaper": 0.9987,
+        "bluishPaper": 0.9991
       }
     }
   ]

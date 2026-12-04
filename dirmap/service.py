@@ -801,8 +801,10 @@ def sheet_legend(state):
     kept beside the graphs, so a restart does not read the image again.
     """
     terrain = store.artifact_path(state, 'terrain.npz')
+    radii = [c['radiusPx'] for c in state.get('controls', []) if c.get('role', 'control') == 'control' and c.get('radiusPx')]
+    radius = float(np.median(radii)) if radii else None
     key = hashlib.sha256(json.dumps([legend_rules.CLASSIFIER, state['sourceHash'], store.file_hash(terrain),
-                                     state['width'], state['height']]).encode()).hexdigest()
+                                     state['width'], state['height'], round(radius, 1) if radius else None]).encode()).hexdigest()
     directory = graph_cache.directory().parent/'legend'
     path = directory/(key+'.npz')
     try:
@@ -812,10 +814,11 @@ def sheet_legend(state):
         pass  # a lost scratch file is derived again
     with np.load(terrain) as artifact:
         costs = artifact['costs']
-        masks = {kind: artifact[kind] for kind in ('paved', 'open_ground', 'stairs', 'lower_level') if kind in artifact}
+        masks = {kind: artifact[kind] for kind in ('paved', 'open_ground', 'stairs', 'lower_level',
+                                                   'footpath', 'undergrowth', 'earth_bank') if kind in artifact}
         fixed = {item['id']: int(np.count_nonzero(artifact[item['id']])) for item in legend_rules.FIXED if item['id'] in artifact}
     image = read_image(store.get_asset(state['assetId'])['path'], (state['width'], state['height']))
-    classes = legend_rules.classify(costs, masks, image)
+    classes = legend_rules.classify(costs, masks, image, radius=radius)
     metadata = {'colours': legend_rules.swatches(classes, image), 'fixed': fixed}
     del image, costs, masks
     try:

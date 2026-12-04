@@ -22,6 +22,10 @@ from .network_registration import map_footprint, map_body
 from .contours import extract as extract_contours
 from .point_symbols import recover_point_ink
 from .canopies import open_boundaries as canopy_boundaries
+from .earth_banks import detect_earth_banks
+from .footpaths import detect_footpaths, solid_area, solid_roofs
+from .legend import neutral as neutralise_sheet
+from .undergrowth import detect_undergrowth
 
 
 def read_image(path, target_size=None):
@@ -814,10 +818,23 @@ def analyze(image, labeler=None):
     filled_olive = cv2.morphologyEx(terrain_masks['olive'], cv2.MORPH_CLOSE, np.ones((stroke_width, stroke_width), np.uint8))
     olive_support = cv2.blur((terrain_masks['olive'] > 0).astype(np.float32), (2*stroke_width+1,)*2)
     terrain_masks['olive'][brown_stroke & (filled_olive > 0) & (olive_support >= .6)] = 255
+    # Conversely, a brown contour or earth bank over passable green blends into
+    # a 1-2 px olive anti-aliasing fringe that is not an out-of-bounds fill.
+    # Strip only fringes away from any solid olive interior and sandwiched
+    # between a thin brown stroke and passable green.
+    olive_core = cv2.erode(terrain_masks['olive'], np.ones((3, 3), np.uint8)) > 0
+    near_real_olive = cv2.dilate(olive_core.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    thin_brown = brown_stroke & (recovered[:, :, 2].astype(np.int16) > recovered[:, :, 1].astype(np.int16)+8)
+    thin_brown &= ~(cv2.morphologyEx(thin_brown.astype(np.uint8), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8)) > 0)
+    near_brown = cv2.dilate(thin_brown.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    passable_green = (terrain_masks['green'] > 0) & (terrain_masks['dark_green'] == 0) & (terrain_masks['olive'] == 0)
+    near_green = cv2.dilate(passable_green.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    terrain_masks['olive'][(terrain_masks['olive'] > 0) & ~near_real_olive & near_brown & near_green] = 0
     # These full-sheet scratch arrays are not needed by later stages.
     # Releasing them here keeps a large first-time upload from retaining
     # every earlier HSV channel and float mask through contour extraction.
-    del contour_h, contour_s, contour_v, brown_stroke, filled_olive, olive_support
+    del (contour_h, contour_s, contour_v, brown_stroke, filled_olive, olive_support,
+         olive_core, near_real_olive, thin_brown, near_brown, passable_green, near_green)
     # Do not fill an entire external contour: it may contain a courtyard,
     # portico, garden, or an opening through a U-shaped building. Roof fill
     # and its black outline remain hard; real white openings remain visible.
@@ -893,12 +910,36 @@ def analyze(image, labeler=None):
     terrain_masks['black'][canopy_edges > 0] = 0
     photo_mask = photograph_mask(image.shape, photos) > 0
     hard[photo_mask] = 255
+    surface_h, surface_s, surface_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
+    footpath_protected = (solid_roofs(buildings, surface_v) | (water_regions > 0)
+                          | solid_area(terrain_masks['dark_green'], 3) | solid_area(terrain_masks['olive'], 3)
+                          | (restrictions > 0) | (unknown_ink > 0) | photo_mask | (stairs > 0)).astype(np.uint8)*255
+    footpath_dashes, footpath_corridor, footpath_count = detect_footpaths(recovered, footpath_protected, controls)
+    footpath_open = (cv2.dilate(footpath_dashes, np.ones((3, 3), np.uint8)) > 0) & (footpath_protected == 0)
+    hard[footpath_open] = 0
+    buildings[footpath_open] = 0
+    terrain_masks['black'][footpath_open] = 0
+    terrain_masks['dark_green'][footpath_open] = 0
+    terrain_masks['olive'][footpath_open] = 0
+    footpath_corridor[hard > 0] = 0
+    footpath_pixels = int(np.count_nonzero(footpath_corridor))
+    del footpath_protected, footpath_dashes, footpath_open
+    neutral_recovered = neutralise_sheet(recovered)
+    undergrowth = detect_undergrowth(neutral_recovered)
+    undergrowth[photo_mask | (hard > 0)] = 0
+    undergrowth_pixels = int(np.count_nonzero(undergrowth))
+    earth_banks, earth_bank_count = detect_earth_banks(neutral_recovered, controls)
+    earth_banks[photo_mask | (hard > 0)] = 0
+    earth_bank_pixels = int(np.count_nonzero(earth_banks))
+    del neutral_recovered
     costs = np.ones((height, width), np.float32)
     costs[terrain_masks['green'] > 0] = 1.5
     del terrain_masks['green']
+    costs[undergrowth > 0] = 1.5
+    costs[earth_banks > 0] = 2.0
     costs[stairs > 0] = 1.7
+    costs[footpath_corridor > 0] = 1.0
     costs[hard > 0] = 0
-    surface_h, surface_s, surface_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
     paving = (surface_h <= 30) & (surface_s >= 12) & (surface_s <= 110) & (surface_v >= 205) & (costs > 0)
     open_ground = (surface_v >= 205) & ((surface_h < 32) | (surface_s < 55)) & (costs > 0)
     del surface_h, surface_s, surface_v, recovered
@@ -915,6 +956,9 @@ def analyze(image, labeler=None):
                           'prohibited': (restrictions > 0) | (unknown_ink > 0) | photo_mask,
                           'stairs': stairs > 0,
                           'lower_level': lower_area > 0,
+                          'footpath': footpath_corridor > 0,
+                          'undergrowth': undergrowth > 0,
+                          'earth_bank': earth_banks > 0,
                           'canopy_openings': canopy_edges > 0,
                           'course_ink': hidden > 0, 'uncertain_ink': unknown_ink > 0},
             'statistics': {'buildingCandidates': sum(f['kind']=='building' for f in features),
@@ -928,6 +972,11 @@ def analyze(image, labeler=None):
                            'recoveredDarkInkPixels': recovered_dark_ink,
                            'canopyCandidates': canopy_count,
                            'canopyBoundaryPixels': int(np.count_nonzero(canopy_edges)),
+                           'footpathCandidates': footpath_count,
+                           'footpathPixels': footpath_pixels,
+                           'undergrowthPixels': undergrowth_pixels,
+                           'earthBankCandidates': earth_bank_count,
+                           'earthBankPixels': earth_bank_pixels,
                            'forbiddenPixelFraction': round(float(np.mean(hard > 0)), 4),
                            'restoredCourseInkPixels': int(np.count_nonzero(hidden)),
                            'continuedBarrierPixels': continued_barrier_pixels,

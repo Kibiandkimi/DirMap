@@ -44,15 +44,18 @@ def main():
             continue
         with np.load(store.artifact_path(state, 'terrain.npz')) as artifact:
             costs = artifact['costs']
-            masks = {kind: artifact[kind] for kind in ('paved', 'open_ground', 'stairs', 'lower_level') if kind in artifact}
+            masks = {kind: artifact[kind] for kind in ('paved', 'open_ground', 'stairs', 'lower_level',
+                                                       'footpath', 'undergrowth', 'earth_bank') if kind in artifact}
+        radii = [c['radiusPx'] for c in state.get('controls', []) if c.get('role', 'control') == 'control' and c.get('radiusPx')]
+        radius = float(np.median(radii)) if radii else None
         image = read_image(asset['path'], (state['width'], state['height']))
-        original = legend.classify(costs, masks, image)
+        original = legend.classify(costs, masks, image, radius=radius)
         walkable = original > 0
         entry = {'assetId': asset['id'], 'name': asset.get('name'), 'sha256': asset['sha256'], 'size': [state['width'], state['height']],
                  'shares': {names[code]: round(float((original == code).sum()/max(1, walkable.sum())), 4) for code in names},
                  'colours': legend.swatches(original, image), 'agreement': {}}
         for name, damaged in copies(image).items():
-            agreement = float((legend.classify(costs, masks, damaged)[walkable] == original[walkable]).mean())
+            agreement = float((legend.classify(costs, masks, damaged, radius=radius)[walkable] == original[walkable]).mean())
             entry['agreement'][name] = round(agreement, 4)
             if agreement < (.98 if name in ('dim', 'creamPaper', 'bluishPaper') else .93):
                 failed.append(f"{asset['id']} {name} {agreement:.3f}")

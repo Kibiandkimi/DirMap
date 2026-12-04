@@ -16,25 +16,32 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .earth_banks import detect_earth_banks
+from .footpaths import detect_footpaths
 from .graph import segment_pixels
+from .undergrowth import detect_undergrowth
 
 SCHEMA = 'legend-coefficients-v1'
 # How pixels are sorted into classes; part of every cached class raster's name.
-CLASSIFIER = 'sheet-colours-v4-green-levels'
+CLASSIFIER = 'sheet-colours-v5-symbols'
 MIN_FACTOR, MAX_FACTOR = .5, 10.
 EDITED = 255
 
 # Codes are stored in rasters. `default` is the cost the recogniser gives the
 # class, so a plan without rules is exactly the map as recognised.
 CLASSES = (
-    {'id': 'paved', 'code': 1, 'label': '铺装地面与道路', 'symbol': '浅棕色铺装', 'default': 1., 'color': '#ecd4ac'},
+    {'id': 'paved', 'code': 1, 'label': '铺装地面与道路', 'symbol': '浅棕/橙棕铺装', 'default': 1., 'color': '#ecd4ac'},
+    {'id': 'footpath', 'code': 10, 'label': '小径', 'symbol': '黑色虚线：无铺装小径、林间小路', 'default': 1., 'color': '#555555'},
     {'id': 'open', 'code': 2, 'label': '开阔地（黄色）', 'symbol': '黄色：草坪、空旷地', 'default': 1., 'color': '#ffd470'},
-    {'id': 'white', 'code': 7, 'label': '白色区域', 'symbol': '白色：林地或未着色地面', 'default': 1., 'color': '#ffffff'},
+    {'id': 'semi_open', 'code': 13, 'label': '稀树空旷地', 'symbol': '黄底白点：稀疏乔木或灌木空旷地', 'default': 1., 'color': '#ffe194'},
+    {'id': 'white', 'code': 7, 'label': '白色区域', 'symbol': '白色：好跑树林或未着色地面', 'default': 1., 'color': '#ffffff'},
+    {'id': 'undergrowth', 'code': 12, 'label': '矮植被', 'symbol': '绿色竖条纹：通视性好的矮植被', 'default': 1.5, 'color': '#9ae68f'},
     {'id': 'green', 'code': 3, 'label': '浅绿植被', 'symbol': '绿色：可通行植被', 'default': 1.5, 'color': '#b9e39a'},
     # Only on sheets printed in two or three distinct greens; the recogniser
     # passes all of them at one cost, so that is their default here too.
     {'id': 'green2', 'code': 8, 'label': '中绿植被', 'symbol': '较深的绿：规范中为难行植被', 'default': 1.5, 'color': '#86d970'},
     {'id': 'green3', 'code': 9, 'label': '浓绿植被', 'symbol': '最深的绿：规范中多为不可通行植被，请对照现场', 'default': 1.5, 'color': '#3fc22a'},
+    {'id': 'earth_bank', 'code': 11, 'label': '土崖（土坎）', 'symbol': '棕色带短齿线：陡坡、土坎', 'default': 2., 'color': '#b86b35'},
     {'id': 'stairs', 'code': 4, 'label': '台阶', 'symbol': '台阶（短横纹）', 'default': 1.7, 'color': '#b48a5a'},
     {'id': 'lower', 'code': 5, 'label': '架空层与有顶通道', 'symbol': '灰白斜纹或浅灰', 'default': 1., 'color': '#d4d6da'},
     {'id': 'other', 'code': 6, 'label': '其他可通行地面', 'symbol': '未归入以上类别', 'default': 1., 'color': '#e6e6e6'},
@@ -46,20 +53,73 @@ FIXED = (
     {'id': 'vegetation', 'label': '不可通行植被（深绿）', 'color': '#3f8f4f'},
     {'id': 'olive', 'label': '禁入区（橄榄绿）', 'color': '#a4b419'},
     {'id': 'prohibited', 'label': '紫色禁区与未识别油墨', 'color': '#b455c8'},
-    {'id': 'point_ink', 'label': '围墙、栏杆与黑色符号', 'color': '#222222'},
+    {'id': 'point_ink', 'label': '围墙、栏杆、石崖与黑色符号', 'color': '#222222'},
 )
 BY_ID = {item['id']: item for item in CLASSES}
 ORDER = tuple(item['id'] for item in CLASSES)
 
 
-def classify(costs, semantics, image=None):
+def _semi_open(hue, saturation, value, free, radius=None):
+    """ISSprOM 402/404 semi-open land: yellow open ground with a regular white dot grid."""
+    height, width = hue.shape
+    scale = float(radius) if radius is not None else max(12., float(np.sqrt(height*width))/85.)
+    yellow = free & (hue >= 16) & (hue <= 34) & (saturation >= 65) & (value >= 220)
+    if not yellow.any():
+        return np.zeros((height, width), bool)
+    ys, xs = np.nonzero(yellow)
+    dot_close = min(17, max(9, int(round(scale*.35)) | 1))
+    span = min(23, max(13, int(round(scale*.55)) | 1))
+    pad = span+2
+    y0, y1 = max(0, int(ys.min())-pad), min(height, int(ys.max())+pad+1)
+    x0, x1 = max(0, int(xs.min())-pad), min(width, int(xs.max())+pad+1)
+    del ys, xs
+    sub_y = yellow[y0:y1, x0:x1]
+    closed = cv2.morphologyEx(sub_y.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((dot_close, dot_close), np.uint8)) > 0
+    holes = closed & ~sub_y & free[y0:y1, x0:x1] & (saturation[y0:y1, x0:x1] < 55) & (value[y0:y1, x0:x1] >= 220)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(holes.astype(np.uint8), 8)
+    max_side = min(18, max(10, int(round(scale*.42))))
+    max_area = max_side*max_side
+    keep_dot = np.zeros(count, bool)
+    for index in range(1, count):
+        _, _, cw, ch, area = stats[index]
+        if 4 <= area <= max_area and max(cw, ch) <= max_side and max(cw, ch) <= min(cw, ch)*2.2 and area >= cw*ch*.45:
+            keep_dot[index] = True
+    dots = keep_dot[labels]
+    if not dots.any():
+        return np.zeros((height, width), bool)
+    grown = cv2.dilate(dots.astype(np.uint8), np.ones((span, span), np.uint8))
+    groups, group_labels = cv2.connectedComponents(grown, connectivity=8)
+    pairs = group_labels[dots].astype(np.int64)*(count+1)+labels[dots]
+    pairs.sort()
+    unique = pairs[np.r_[True, pairs[1:] != pairs[:-1]]]
+    counts = np.bincount(unique // (count+1), minlength=groups)
+    sub_h, sub_v = hue[y0:y1, x0:x1], value[y0:y1, x0:x1]
+    keep_group = np.zeros(groups, bool)
+    for group_id in np.flatnonzero(counts >= 4):
+        if group_id == 0:
+            continue
+        region_yellow = (group_labels == group_id) & sub_y
+        if region_yellow.sum() < 20:
+            continue
+        # Guard against orange-brown earth bank edges (H ~ 14, V ~ 208).
+        if float(np.median(sub_h[region_yellow])) >= 17.5 and float(np.median(sub_v[region_yellow])) >= 225.:
+            keep_group[group_id] = True
+    result = np.zeros((height, width), bool)
+    result[y0:y1, x0:x1] = keep_group[group_labels] & closed
+    return result
+
+
+def classify(costs, semantics, image=None, radius=None):
     """One code per pixel of the recognised sheet; 0 where nobody may walk.
 
-    The recognised layers say what is paving, pale ground, stairs or a lower
-    level. The sheet's own colours then separate yellow open land from white
-    ground and from light grey canopies, and line work lying across an area
-    (a contour, a print fringe, course ink) takes the class of that area:
-    closing grass must not leave its contour lines open as paths.
+    The recognised layers say what is paving, pale ground, stairs, lower
+    levels, footpaths, undergrowth or earth banks. The sheet's own colours then
+    separate yellow open land, dotted semi-open land, white ground, light grey
+    canopies and multi-level greens, and recover undergrowth, earth banks and
+    footpaths on already-recognised sheets whose terrain artifact predates them.
+    Line work lying across an area (a contour, a print fringe, course ink) takes
+    the class of that area: closing grass must not leave its contour lines open
+    as paths.
     """
     costs = np.asarray(costs)
     code = {item['id']: item['code'] for item in CLASSES}
@@ -70,6 +130,7 @@ def classify(costs, semantics, image=None):
         value = semantics.get(name)
         return None if value is None else np.asarray(value) > 0
     paved, pale, stairs, lower = (mask(name) for name in ('paved', 'open_ground', 'stairs', 'lower_level'))
+    footpath, undergrowth, earth_bank = (mask(name) for name in ('footpath', 'undergrowth', 'earth_bank'))
     if image is None:
         if pale is not None:
             result[free & pale] = code['open']
@@ -93,12 +154,42 @@ def classify(costs, semantics, image=None):
             tan &= _solid(tan, 5) | ~(cv2.dilate(brown.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
             result[tan] = code['paved']
             del tan, brown
+        # ISSprOM 501 heavy-traffic paving (50% orange-brown): solid bright area only.
+        heavy_paved = free & _solid((hue >= 4) & (hue <= 22) & (saturation >= 110) & (saturation <= 185) & (value >= 215), 5)
+        result[heavy_paved] = code['paved']
+        del heavy_paved
         # Yellow is more saturated than any paving tint, whichever mask took it.
         result[areal & _solid((hue >= 16) & (hue <= 34) & (saturation >= 90) & (value >= 200), 3)] = code['open']
-        del hue, saturation, value, areal
+        semi = _semi_open(hue, saturation, value, free, radius=radius)
+        result[semi] = code['semi_open']
+        del areal, semi
+        if undergrowth is None or earth_bank is None or footpath is None:
+            # Skip solid blocked regions (photo cards, large roofs/lakes) when
+            # inferring symbols from an older terrain artifact; thin dashes stay intact.
+            solid_blocked = cv2.morphologyEx((~free).astype(np.uint8), cv2.MORPH_OPEN, np.ones((15, 15), np.uint8)) > 0
+            if solid_blocked.any():
+                scan = image.copy()
+                scan[solid_blocked] = 255
+                scan_bgr = cv2.split(scan)
+                scan_hsv = cv2.split(cv2.cvtColor(scan, cv2.COLOR_BGR2HSV))
+            else:
+                scan = image
+                scan_bgr = (blue, green_channel, red)
+                scan_hsv = (hue, saturation, value)
+            del solid_blocked
+            if undergrowth is None:
+                undergrowth = detect_undergrowth(scan, bgr=scan_bgr) > 0
+            if earth_bank is None:
+                earth_bank = detect_earth_banks(scan, radius=radius, hsv=scan_hsv, bgr=scan_bgr)[0] > 0
+            if footpath is None:
+                footpath = detect_footpaths(scan, radius=radius, hsv=scan_hsv, bgr=scan_bgr)[1] > 0
+            del scan, scan_bgr, scan_hsv
+        del hue, saturation, value
     # The recogniser writes these two costs itself; no mask is kept for green.
     # Greenish fringes of blue north lines and of dark vegetation are strokes.
-    vegetation = free & _solid(costs == np.float32(1.5), 3)
+    solid_green_src = (costs == np.float32(1.5)) if undergrowth is None else ((costs == np.float32(1.5)) & ~undergrowth)
+    vegetation = free & _solid(solid_green_src, 3)
+    del solid_green_src
     result[vegetation] = code['green']
     if image is not None and vegetation.any():
         # How much green ink: 30%, 60% and 100% screens are different symbols.
@@ -116,11 +207,19 @@ def classify(costs, semantics, image=None):
             lighter = free & ((result == code['other']) | (result == code['green']) | ((result == code['green2']) & (name == 'green3')))
             filled = cv2.morphologyEx(level.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((2*reach+1, 2*reach+1), np.uint8)) > 0
             result[lighter & filled] = code[name]
-        del density, blue, green_channel, red, levels
+        del density, levels
+    if image is not None:
+        del blue, green_channel, red
+    if undergrowth is not None:
+        result[free & undergrowth & (result != code['paved'])] = code['undergrowth']
     if lower is not None:
         result[free & lower] = code['lower']
+    if earth_bank is not None:
+        result[free & earth_bank] = code['earth_bank']
     stairs = costs == np.float32(1.7) if stairs is None else stairs & (costs == np.float32(1.7))
     result[free & stairs] = code['stairs']
+    if footpath is not None:
+        result[free & footpath] = code['footpath']
     return absorb_strokes(result)
 
 
@@ -201,10 +300,12 @@ def absorb_strokes(classes):
     """Give unclassified line work the class of the area it lies in."""
     other = BY_ID['other']['code']
     loose = classes == other
-    if not loose.any() or not (~loose & (classes > 0)).any():
+    linear = (classes == BY_ID['footpath']['code']) | (classes == BY_ID['earth_bank']['code'])
+    areal = (classes > 0) & ~loose & ~linear
+    known = areal if areal.any() else (classes > 0) & ~loose
+    if not loose.any() or not known.any():
         return classes
     reach = int(np.clip(round(max(classes.shape)/700), 3, 6))
-    known = (classes > 0) & ~loose
     distance, labels = cv2.distanceTransformWithLabels((~known).astype(np.uint8), cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL)
     nearest = np.zeros(int(labels.max())+1, np.uint8)
     nearest[labels[known]] = classes[known]
@@ -219,11 +320,31 @@ def swatches(classes, image, limit=40000):
     result = {}
     flat, pixels = classes.ravel(), image.reshape(-1, 3)
     for item in CLASSES:
+        if item['id'] == 'footpath':
+            continue  # corridors include background gaps; keep the dashed-black swatch
         ids = np.flatnonzero(flat == item['code'])
         if len(ids) < 50:
             continue
         ids = ids[::max(1, len(ids)//limit)]
-        blue, green, red = np.median(pixels[ids], axis=0).astype(int)
+        sample = pixels[ids]
+        if item['id'] == 'undergrowth':
+            ink = sample[:, 1].astype(np.int16) > np.maximum(sample[:, 0], sample[:, 2]).astype(np.int16)+12
+            if ink.sum() < 20:
+                continue
+            sample = sample[ink]
+        elif item['id'] == 'earth_bank':
+            ink = ((sample[:, 2].astype(np.int16) > sample[:, 1].astype(np.int16)+12)
+                   & (sample[:, 1].astype(np.int16) > sample[:, 0].astype(np.int16)+10)
+                   & (sample[:, 2] <= 220))
+            if ink.sum() < 20:
+                continue
+            sample = sample[ink]
+        elif item['id'] == 'semi_open':
+            ink = (sample[:, 2].astype(np.int16) > sample[:, 0].astype(np.int16)+40) & (sample[:, 1].astype(np.int16) > sample[:, 0].astype(np.int16)+35)
+            if ink.sum() < 20:
+                continue
+            sample = sample[ink]
+        blue, green, red = np.median(sample, axis=0).astype(int)
         result[item['id']] = f'#{red:02x}{green:02x}{blue:02x}'
     return result
 

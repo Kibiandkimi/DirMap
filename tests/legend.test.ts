@@ -22,6 +22,10 @@ test('rules are cleaned into the order and form the server stores', () => {
   assert.equal(describeLegendRules(undefined), '');
   assert.equal(legendSummary(rules), '已调整 2 项');
   assert.equal(legendSummary([]), '按地图默认');
+  const symbols = cleanLegendRules([{ classId: 'earth_bank', forbidden: true }, { classId: 'undergrowth', factor: 2.5 },
+    { classId: 'footpath', factor: 1.2 }, { classId: 'semi_open', factor: 1 }, { classId: 'earth_bank', factor: 2 }]);
+  assert.deepEqual(symbols, [{ classId: 'footpath', factor: 1.2 }, { classId: 'undergrowth', factor: 2.5 }, { classId: 'earth_bank', forbidden: true }]);
+  assert.equal(describeLegendRules(symbols), '小径 ×1.2、矮植被 ×2.5、土崖（土坎）禁行');
 });
 
 test('a row turns into a rule, back into the default, or an error', () => {
