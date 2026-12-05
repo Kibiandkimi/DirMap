@@ -12,7 +12,7 @@
 
 本机磁盘剩余不足 2 GiB 时，可用 `DIRMAP_MIN_FREE_MIB=512 ./tools/run.sh` 启动，将导入地图的预留空间设为 512 MiB（允许配置的下限）；正式服务默认仍预留 2 GiB。
 
-打开 **http://localhost:8765**。新环境或 `/tmp` 被清理后先运行：
+打开 **<http://localhost:8765>**。新环境或 `/tmp` 被清理后先运行：
 
 ```bash
 ./tools/setup.sh
