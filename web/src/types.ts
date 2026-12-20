@@ -31,7 +31,7 @@ export interface MapState {
   registrationStale?: boolean;
   terrainSchema?: string;
   terrainStale?: boolean;
-  sourceImage?: { encodedSize: Pixel; orientedSourceSize: Pixel; workingSize: Pixel; resized: boolean; exifOrientation: number; decoderReduction: number; pixelFrame: string; workingToSource: number[][] };
+  sourceImage?: { encodedSize: Pixel; orientedSourceSize: Pixel; workingSize: Pixel; resized: boolean; exifOrientation: number; decoderReduction: number; pixelFrame: string; workingToSource: number[][]; autoRotationDeg?: number; photoEnhanced?: boolean; sourceFormat?: string };
   controls: Control[]; edits: TerrainEdit[]; extent?: number[]; reviewed: boolean;
   sheetPhotos?: SheetPhoto[];
   overlayScope?: 'full-sheet';
@@ -123,7 +123,7 @@ export interface TeamRecommendation {
 }
 export interface Job<T = unknown> {
   id: string; kind: string; assetId: string; state: 'queued' | 'running' | 'succeeded' | 'failed';
-  progress: number; message?: string; createdAt: number; recovered?: boolean; attempts: number; result?: T;
+  progress: number; message?: string; workerName?: string; createdAt: number; recovered?: boolean; attempts: number; result?: T;
   error?: string; cancelled?: boolean; cancelRequested?: boolean; resultPruned?: boolean;
 }
 export interface Approach {

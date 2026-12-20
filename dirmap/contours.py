@@ -30,23 +30,25 @@ def trace_lines(skeleton, minimum_length=0.):
             neighbours[a].append(b); neighbours[b].append(a)
     visited, result = set(), []
     count = len(xs)
-    key = lambda a, b: min(a, b)*count+max(a, b)
     starts = [i for i, ns in enumerate(neighbours) if len(ns) != 2]
     starts.extend(i for i, ns in enumerate(neighbours) if len(ns) == 2)
     for start in starts:
         for following in neighbours[start]:
-            if key(start, following) in visited:
+            edge = start*count+following if start < following else following*count+start
+            if edge in visited:
                 continue
             path = [start]; previous, current = start, following
-            visited.add(key(previous, current))
+            visited.add(edge)
             while True:
                 path.append(current)
                 if current == start or len(neighbours[current]) != 2:
                     break
-                next_node = next(i for i in neighbours[current] if i != previous)
-                if key(current, next_node) in visited:
+                ns = neighbours[current]
+                next_node = ns[0] if ns[1] == previous else ns[1]
+                edge = current*count+next_node if current < next_node else next_node*count+current
+                if edge in visited:
                     break
-                visited.add(key(current, next_node))
+                visited.add(edge)
                 previous, current = current, next_node
             if (len(path)-1)*math.sqrt(2) < minimum_length:
                 continue

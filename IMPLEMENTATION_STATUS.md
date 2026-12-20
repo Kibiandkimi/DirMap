@@ -1,5 +1,31 @@
 # 实施状态与继续工作的依据
 
+## 2026-12-20 拍摄地图识别泛化、本机性能优化与分布式算力节点
+
+- **目标**：① 增强泛化并支持手机拍摄纸质定向地图识别（验证样本 `/home/kibi/下载/OrientEnhance.zip`，三张 HUAWEI nova 16 拍摄的 `.heic` 折痕地图）；② 优化处理性能并提供分布式计算能力（将本机 / MacBook Air 等多核设备接入服务器分担计算）。详细设计见 `design/photo-and-distributed-compute.zh-CN.md`。
+- **拍摄地图识别与格式支持**（零 `TERRAIN_SCHEMA` / `ROUTING_SCHEMA` 升级，已发布课程不失效）：
+  - **`dirmap/image_metadata.py`、`dirmap/images.py`、`dirmap/app.py`、`web/src/`**：按魔数支持 JPEG/PNG/WebP/HEIF（含 ISO BMFF `ftyp`/`ispe` 头解析与 `pillow-heif`/`heif-convert`/`magick`/`sips`/`ffmpeg` 解码降级，以及扩展名为 `.heic` 但载荷为 JPEG 的机型输出）；上传接口与前端选择器放开 `.webp`/`.heic`/`.heif`；`read_map_image` 新增 `extra_rotation`（0/90/180/270° 顺时针）及精确可逆的 `workingToSource` 映射；编辑器对扶正或光照增强后的图幅自动显示 `working.jpg`。
+  - **`dirmap/photo_sheet.py`、`dirmap/vision.py`、`dirmap/service.py`**：
+    - `is_photographed_sheet` 仅在真实拍摄纸张（无数字纯白区且存在明显暗度/色偏/纹理）时触发，9 张既有数字实图及 36 份损坏副本全部返回 `False`；
+    - `normalize_photographed_sheet` 以纸面色度像素做三尺度归一化高斯卷积平场校正，消除冷蓝偏色、暗角与折痕阴影而不漂白操场/植被/屋顶；
+    - `detect_sheet_rotation` 结合细蓝色磁北线方向与去表框后的并行 Tesseract 方向评分自动扶正，并在方向已确认时跳过 `global_registration` 的 110 角度旋转穷举；
+    - `printed_course_mask` 用相对色度 $(R-G)/R \ge 0.20$ 且 $B \ge G-16$ 提取印刷暗红/酒红课程标记（深折痕阴影下仍保持完整，且与 $G \gg B$ 的棕色等高线分离）；`detect_control_table_mask` 识别并屏蔽直角网格 IOF 检查点说明表；`photographed_map_body` 分离地图本体与折痕纸缘。
+  - **三张实拍折痕图端到端实测**（基线原代码仅检出 3 / 0 / 3 个圈、0 个编号且无法配准）：
+    - `IMG_20261216_084204.heic`（B 路线）：自动逆时针 90°（`rot=270`），检出 **15/15** 个圈（0 误检），无基准图独立自动配准至粤海校区 OSM **p95 = 7.58 m**，三队路线规划全部可达；
+    - `IMG_20261216_093219.heic`（A 路线，深折痕）：自动顺时针 90°（`rot=90`），检出 **15/15**（14 检查点 + 1 起终点，13/14 编号读出，0 误检），自动配准 **p95 = 1.41 m**，路线规划全部可达；
+    - `IMG_20261216_093253.heic`（C 路线，重度揉皱）：自动逆时针 90°（`rot=270`），检出 **15/15**（14 检查点 + 1 起点，0 误检），同场地跨图 SIFT 配准 1.0 s **p95 = 1.63 m**（无基准图时自动提供首选候选位置），路线规划全部可达。
+- **本机性能优化**：
+  - `dirmap/ocr.py`：改为内存 PNG 管道直传 `tesseract stdin stdout` + `OMP_THREAD_LIMIT=1` + 跨检查点线程池并行 + 裁剪去重；
+  - `dirmap/vision.py`：`north_guides` 仅对细蓝线做霍夫投票；`refine_circle` 360 射线游程向量化；`ring_candidates` 预计算三角函数；
+  - `dirmap/contours.py`：内联 `trace_lines` 边键消除数十万次 Python lambda 调用；
+  - `dirmap/shortest_paths.cpp`、`dirmap/native.py`、`dirmap/exact.py`、`dirmap/global_registration.py`：最短路升级 4-ary 最小堆并解除 2 线程硬编码上限（61 万节点 15 源点中位耗时从 2 核 1127 ms 降至 8 核 511 ms，2.2× 加速）；CP-SAT 与全局配准 FFT 互相关按核数并行（2 核 892 MiB 服务器上 FFT 自动保持单线程控内存）。
+  - 九张数字实图总识别时间从 **334.1 s 降至 248.4 s**（深大定向图 1：48.0 → 18.9 s，深大定向图 3：26.3 → 19.6 s，大沙河：61.4 → 43.4 s，全部 9 张识别结果逐项一致）。
+- **分布式算力卸载**（`dirmap/cluster.py`、`dirmap/jobs.py`、`dirmap/app.py`、`tools/compute_worker.py`、`web/src/`）：
+  - Pull 模式算力节点协议（`/api/cluster/worker/*`），Bearer 共享令牌 `DIRMAP_WORKER_TOKEN` 恒定时间认证（未配置时返回 503）；支持公网 HTTPS 与 Tailscale/EasyTier 内网直连，无需客户端开端口；
+  - 每次领任务签发唯一 `leaseToken`，节点在下载、子进程隔离执行与结果上传全阶段持续续租并响应取消；断线/崩溃 45 s 租约过期自动回退其他节点或服务器本地执行，本地重启不中断健康远端任务；
+  - 输入按 SHA-256 本地缓存，支持 `--concurrency N` 多图并行，服务器端对回传归档先限流解压（防 PAX 元数据炸弹与路径穿越）再在 `store.LOCK` 内原子提交 `state.json`（含 `graphHash` 与 `baseGraphHash`）及派生文件；前端顶栏与任务进度条展示在线算力节点与执行节点名。
+  - 已由独立对抗审查（Sonnet）逐项复现并修复 10 项租约/安全/快照边界问题，全部补入自动化回归测试（`tests/test_photo_sheet.py`、`tests/test_cluster.py`）。
+
 ## 2026-12-04 土崖、小径、矮植被与稀树空旷地识别，以及服务器后量子加密迁移
 
 - **现象**：用户反馈土崖（土坎）、小径、矮植被等 ISSprOM 2019-2 图例未被识别。检查九张实图（中山公园—南头古城、丽湖校区、大沙河公园、粤海拼版及微信压缩版、深大 1/2/3、中山公园底图）后确认四类共性问题：

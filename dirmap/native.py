@@ -65,8 +65,14 @@ def shortest_paths(matrix, sources, targets=None):
         raise ValueError('最短路边无效')
     distance = np.empty((len(sources), n), dtype=np.float64)
     parent = np.empty((len(sources), n), dtype=np.int32)
+    raw_threads = os.environ.get('DIRMAP_THREADS')
+    try:
+        workers = int(raw_threads) if raw_threads else min(8, os.cpu_count() or 2)
+    except ValueError:
+        workers = min(8, os.cpu_count() or 2)
+    workers = max(1, min(16, workers))
     status = kernel.dirmap_dijkstra(n, offsets, neighbours, weights, len(sources), sources,
-                                   len(targets), targets, distance, parent, 2)
+                                   len(targets), targets, distance, parent, workers)
     if status:
         raise MemoryError('最短路计算资源不足')
     return distance, parent

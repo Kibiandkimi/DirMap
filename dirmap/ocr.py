@@ -1,13 +1,12 @@
 """Optional Tesseract number recognition; uncertain labels stay reviewable."""
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import io
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
-import tempfile
 
 import cv2
 import numpy as np
@@ -15,22 +14,37 @@ import numpy as np
 from .symbols import course_ink_mask
 
 
-def number_words(mask, executable, output, offset=(0, 0), scale=1, psm=11, smooth=0):
+def _ocr_workers():
+    raw = os.environ.get('DIRMAP_OCR_WORKERS') or os.environ.get('DIRMAP_THREADS')
+    if raw:
+        try:
+            return max(1, min(8, int(raw)))
+        except ValueError:
+            pass
+    return max(1, min(6, os.cpu_count() or 2))
+
+
+def number_words(mask, executable, output=None, offset=(0, 0), scale=1, psm=11, smooth=0):
     border = 16
     crop = cv2.copyMakeBorder(255-mask, border, border, border, border, cv2.BORDER_CONSTANT, value=255)
     if scale != 1:
         crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     if smooth:
         crop = cv2.GaussianBlur(crop, (0, 0), smooth)
-    cv2.imwrite(str(output), crop)
+    ok, encoded = cv2.imencode('.png', crop)
+    if not ok:
+        return []
+    env = {**os.environ, 'OMP_THREAD_LIMIT': '1'}
     try:
-        process = subprocess.run([executable, str(output), 'stdout', '--psm', str(psm),
+        process = subprocess.run([executable, 'stdin', 'stdout', '--psm', str(psm),
                                    '-c', 'tessedit_char_whitelist=0123456789-', 'tsv'],
-                                  capture_output=True, text=True, timeout=8)
+                                  input=encoded.tobytes(), capture_output=True, timeout=8, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return []
     words = []
-    for row in csv.DictReader(io.StringIO(process.stdout), delimiter='\t'):
+    raw_out = process.stdout
+    stdout = raw_out if isinstance(raw_out, str) else raw_out.decode('utf-8', errors='replace')
+    for row in csv.DictReader(io.StringIO(stdout), delimiter='\t'):
         text = row.get('text', '').strip()
         confidence = float(row.get('conf', -1))
         label = re.fullmatch(r'(?:[1-9]-)?([1-9]\d{0,2})', text)
@@ -45,6 +59,7 @@ def number_words(mask, executable, output, offset=(0, 0), scale=1, psm=11, smoot
                offset[1]-border+(int(row['top'])+int(row['height']))/scale]
         words.append({'label': label.group(1), 'confidence': confidence, 'center': center, 'box': box})
     return words
+
 
 def label_controls(purple, controls, text_ink=None, shades=None):
     executable = os.environ.get('DIRMAP_TESSERACT') or shutil.which('tesseract')
@@ -64,133 +79,170 @@ def label_controls(purple, controls, text_ink=None, shades=None):
     # Saturated course text separates bold numbers from pale restriction
     # hatching. Keep the broad purple mask for terrain and circle detection.
     text_ink = purple if text_ink is None else text_ink
+    same_ink = text_ink is purple or np.array_equal(text_ink, purple)
     clean = text_ink.copy()
-    broad_clean = purple.copy()
-    strokes_removed = cv2.bitwise_and(text_ink, cv2.bitwise_not(course_ink_mask(purple, controls)))
-    broad_strokes_removed = cv2.bitwise_and(purple, cv2.bitwise_not(course_ink_mask(purple, controls)))
+    broad_clean = clean if same_ink else purple.copy()
+    course_strokes = course_ink_mask(purple, controls)
+    not_course = cv2.bitwise_not(course_strokes)
+    strokes_removed = cv2.bitwise_and(text_ink, not_course)
+    broad_strokes_removed = strokes_removed if same_ink else cv2.bitwise_and(purple, not_course)
     for c in controls:
-        cv2.circle(clean, tuple(np.rint(c['pixel']).astype(int)), round(c['radiusPx']*1.2), 0, -1)
-        cv2.circle(broad_clean, tuple(np.rint(c['pixel']).astype(int)), round(c['radiusPx']*1.2), 0, -1)
-    with tempfile.TemporaryDirectory(prefix='dirmap-ocr-') as temporary:
-        output = Path(temporary)/'numbers.png'
+        center = tuple(np.rint(c['pixel']).astype(int))
+        rad = round(c['radiusPx']*1.2)
+        cv2.circle(clean, center, rad, 0, -1)
+        if not same_ink:
+            cv2.circle(broad_clean, center, rad, 0, -1)
 
-        def recognize(mask, offset=(0, 0), scale=1, psm=11):
-            return number_words(mask, executable, output, offset, scale, psm)
+    def recognize(mask, offset=(0, 0), scale=1, psm=11):
+        return number_words(mask, executable, None, offset, scale, psm)
 
-        def glyph_rows(mask, point, radius):
-            x0, y0 = np.maximum(0, np.floor(point-radius*5).astype(int))
-            x1, y1 = np.minimum([width, height], np.ceil(point+radius*5).astype(int))
-            crop = mask[y0:y1, x0:x1]
-            _, _, stats, _ = cv2.connectedComponentsWithStats((crop > 0).astype(np.uint8), connectivity=8)
-            glyphs = [s[:4] for s in stats[1:] if radius*.25 <= s[3] <= radius*1.8
-                      and radius*.06 <= s[2] <= radius*2 and s[4] >= max(4, radius*radius*.035)]
-            rows, used = [], set()
-            for i, box in sorted(enumerate(glyphs), key=lambda item: item[1][0]):
-                if i in used:
-                    continue
-                x, y, w, h = box
-                row = [box]; used.add(i)
-                right = x+w
-                for j, other in sorted(enumerate(glyphs), key=lambda item: item[1][0]):
-                    xx, yy, ww, hh = other
-                    if j in used or not 0 <= xx-right <= max(h, hh)*.7:
-                        continue
-                    if abs(yy+hh/2-y-h/2) > max(h, hh)*.35 or not .55 <= hh/h <= 1.8:
-                        continue
-                    row.append(other); used.add(j); right = xx+ww
-                left, top = np.min(np.array(row)[:, :2], axis=0)
-                right, bottom = np.max(np.array(row)[:, :2]+np.array(row)[:, 2:], axis=0)
-                if .45 <= (right-left)/max(1, bottom-top) <= 4:
-                    rows.append((int(left+x0), int(top+y0), int(right+x0), int(bottom+y0)))
-            rows.sort(key=lambda b: np.linalg.norm(np.array([(b[0]+b[2])/2, (b[1]+b[3])/2])-point))
-            return rows[:8]
-
-        readings = {}
-        normal = [c for c in controls if c.get('role', 'control') == 'control']
-        global_words = recognize(clean)
-        if not np.array_equal(clean, broad_clean):
-            global_words += recognize(broad_clean)
-        for control in controls:
-            if control['id'] not in eligible:
+    def glyph_rows(mask, point, radius):
+        x0, y0 = np.maximum(0, np.floor(point-radius*5).astype(int))
+        x1, y1 = np.minimum([width, height], np.ceil(point+radius*5).astype(int))
+        crop = mask[y0:y1, x0:x1]
+        _, _, stats, _ = cv2.connectedComponentsWithStats((crop > 0).astype(np.uint8), connectivity=8)
+        glyphs = [s[:4] for s in stats[1:] if radius*.25 <= s[3] <= radius*1.8
+                  and radius*.06 <= s[2] <= radius*2 and s[4] >= max(4, radius*radius*.035)]
+        rows, used = [], set()
+        for i, box in sorted(enumerate(glyphs), key=lambda item: item[1][0]):
+            if i in used:
                 continue
-            point, radius = np.asarray(control['pixel']), control['radiusPx']
-            words = global_words.copy()
-
-            def own(word):
-                # Within reach of this ring and nearer to it than to any other.
-                # The sure number of a neighbouring target is not a reading
-                # of this one: counting it left this target's own number,
-                # where the first pass missed it, without a second look.
-                return (np.linalg.norm(word['center']-point) < radius*4.8 and
-                        min(normal, key=lambda c: np.linalg.norm(word['center']-c['pixel'])/c['radiusPx'])['id'] == control['id'])
-            nearby = [word for word in words if own(word)]
-            # A confident single digit can still be only the visible end of
-            # a number. If separate, aligned glyph ink extends its box, read
-            # that complete row before trusting the fragment. Removing just
-            # circle strokes keeps this evidence, unlike erasing the disk.
-            single = [word for word in nearby if len(word['label']) == 1 and word['confidence'] > 90]
-            if single:
-                for mask in (strokes_removed, broad_strokes_removed):
-                    for left, top, right, bottom in glyph_rows(mask, point, radius):
-                        h = bottom-top
-                        supported = False
-                        for word in single:
-                            a, b, c, d = word['box']; wh = d-b
-                            overlap = min(bottom, d)-max(top, b)
-                            if (.7*wh <= h <= wh*1.4 and overlap >= wh*.7
-                                    and left <= word['center'][0] <= right
-                                    and right-left >= c-a+wh*.3
-                                    and (left < a-wh*.2 or right > c+wh*.2)):
-                                supported = True; break
-                        if supported:
-                            words += [word for word in recognize(mask[top:bottom, left:right], (left, top),
-                                      scale=max(2, 48/h), psm=7) if len(word['label']) > 1 and word['confidence'] >= 85]
-            if not any(word['confidence'] > 90 for word in nearby):
-                for factor in (3, 4.5):
-                    x0, y0 = np.maximum(0, np.floor(point-radius*factor).astype(int))
-                    x1, y1 = np.minimum([width, height], np.ceil(point+radius*factor).astype(int))
-                    words += recognize(clean[y0:y1, x0:x1], (x0, y0), scale=2)
-                x0, y0 = np.maximum(0, np.floor(point+[radius*.35, -radius*3.6]).astype(int))
-                x1, y1 = np.minimum([width, height], np.ceil(point+[radius*3.2, -radius*.35]).astype(int))
-                if x1 > x0 and y1 > y0:
-                    words += recognize(clean[y0:y1, x0:x1], (x0, y0), scale=3, psm=7)
-                # A numeral often touches a circle. Erasing the whole disk
-                # destroys that numeral, so retry actual glyph rows from the
-                # original ink and a stroke-only mask, keeping full geometry.
-                for mask in (text_ink, strokes_removed, purple, broad_strokes_removed):
-                    if x1 > x0 and y1 > y0:
-                        words += recognize(mask[y0:y1, x0:x1], (x0, y0), scale=4, psm=7)
-                        # An upper crop can contain a second row of unrelated
-                        # hatching. Sparse-text mode plus a small opening
-                        # separates the digits from circle remnants/JPEG ink.
-                        opened = cv2.morphologyEx(mask[y0:y1, x0:x1], cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-                        words += recognize(opened, (x0, y0), scale=4, psm=11)
-                    for left, top, right, bottom in glyph_rows(mask, point, radius):
-                        words += recognize(mask[top:bottom, left:right], (left, top), scale=max(2, 48/(bottom-top)), psm=7)
-                if shades is not None and not any(word['confidence'] > 90 and own(word) for word in words):
-                    # Digits some sixteen pixels tall on a recompressed copy
-                    # are ragged once cut to a mask. Their shades of ink,
-                    # enlarged and smoothed, keep the strokes: read the rows
-                    # of glyphs nearest this ring from those instead.
-                    for mask in (strokes_removed, broad_strokes_removed):
-                        for left, top, right, bottom in glyph_rows(mask, point, radius)[:3]:
-                            left, top = max(0, left-3), max(0, top-3)
-                            words += number_words(shades[top:bottom+3, left:right+3], executable, output, (left, top),
-                                                  scale=64/max(1, bottom-top-3), psm=7, smooth=1.2)
-            options = []
-            for word in words:
-                dist = np.linalg.norm(word['center']-point)
-                if dist > radius*4.8 or not own(word):
+            x, y, w, h = box
+            row = [box]; used.add(i)
+            right = x+w
+            for j, other in sorted(enumerate(glyphs), key=lambda item: item[1][0]):
+                xx, yy, ww, hh = other
+                if j in used or not 0 <= xx-right <= max(h, hh)*.7:
                     continue
-                score = (100-word['confidence'])/8+dist/max(1, radius)
-                options.append((score, word['label'], word['confidence'], word['box']))
-            # A lone digit beside a longer number is a fragment of it.
-            if any(len(option[1]) > 1 for option in options):
-                options = [option for option in options if len(option[1]) > 1]
-            if options:
-                _, label, confidence, box = min(options)
-                control.update(label=label, labelSource='tesseract', labelConfidence=round(confidence/100, 3), labelPixelBox=box)
-                readings[control['id']] = options
+                if abs(yy+hh/2-y-h/2) > max(h, hh)*.35 or not .55 <= hh/h <= 1.8:
+                    continue
+                row.append(other); used.add(j); right = xx+ww
+            left, top = np.min(np.array(row)[:, :2], axis=0)
+            right, bottom = np.max(np.array(row)[:, :2]+np.array(row)[:, 2:], axis=0)
+            if .45 <= (right-left)/max(1, bottom-top) <= 4:
+                rows.append((int(left+x0), int(top+y0), int(right+x0), int(bottom+y0)))
+        rows.sort(key=lambda b: np.linalg.norm(np.array([(b[0]+b[2])/2, (b[1]+b[3])/2])-point))
+        return rows[:8]
+
+    normal = [c for c in controls if c.get('role', 'control') == 'control']
+    workers = _ocr_workers()
+    if same_ink or workers == 1:
+        global_words = recognize(clean)
+        if not same_ink:
+            global_words += recognize(broad_clean)
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(recognize, clean)
+            f2 = pool.submit(recognize, broad_clean)
+            global_words = f1.result()+f2.result()
+
+    fallback_masks = (text_ink, strokes_removed) if same_ink else (text_ink, strokes_removed, purple, broad_strokes_removed)
+    stroke_masks = (strokes_removed,) if same_ink else (strokes_removed, broad_strokes_removed)
+
+    def read_one(control):
+        point, radius = np.asarray(control['pixel']), control['radiusPx']
+        words = global_words.copy()
+        seen_crops = set()
+
+        def recognize_unique(mask_crop, offset=(0, 0), scale=1, psm=11):
+            key = (offset, round(float(scale), 2), psm, mask_crop.shape, mask_crop.tobytes())
+            if key in seen_crops:
+                return []
+            seen_crops.add(key)
+            return recognize(mask_crop, offset, scale, psm)
+
+        def own(word):
+            # Within reach of this ring and nearer to it than to any other.
+            # The sure number of a neighbouring target is not a reading
+            # of this one: counting it left this target's own number,
+            # where the first pass missed it, without a second look.
+            return (np.linalg.norm(word['center']-point) < radius*4.8 and
+                    min(normal, key=lambda c: np.linalg.norm(word['center']-c['pixel'])/c['radiusPx'])['id'] == control['id'])
+
+        nearby = [word for word in words if own(word)]
+        # A confident single digit can still be only the visible end of
+        # a number. If separate, aligned glyph ink extends its box, read
+        # that complete row before trusting the fragment. Removing just
+        # circle strokes keeps this evidence, unlike erasing the disk.
+        single = [word for word in nearby if len(word['label']) == 1 and word['confidence'] > 90]
+        if single:
+            for mask in stroke_masks:
+                for left, top, right, bottom in glyph_rows(mask, point, radius):
+                    h = bottom-top
+                    supported = False
+                    for word in single:
+                        a, b, c, d = word['box']; wh = d-b
+                        overlap = min(bottom, d)-max(top, b)
+                        if (.7*wh <= h <= wh*1.4 and overlap >= wh*.7
+                                and left <= word['center'][0] <= right
+                                and right-left >= c-a+wh*.3
+                                and (left < a-wh*.2 or right > c+wh*.2)):
+                            supported = True; break
+                    if supported:
+                        words += [word for word in recognize_unique(mask[top:bottom, left:right], (left, top),
+                                  scale=max(2, 48/h), psm=7) if len(word['label']) > 1 and word['confidence'] >= 85]
+        if not any(word['confidence'] > 90 for word in nearby):
+            for factor in (3, 4.5):
+                x0, y0 = np.maximum(0, np.floor(point-radius*factor).astype(int))
+                x1, y1 = np.minimum([width, height], np.ceil(point+radius*factor).astype(int))
+                words += recognize_unique(clean[y0:y1, x0:x1], (x0, y0), scale=2)
+            x0, y0 = np.maximum(0, np.floor(point+[radius*.35, -radius*3.6]).astype(int))
+            x1, y1 = np.minimum([width, height], np.ceil(point+[radius*3.2, -radius*.35]).astype(int))
+            if x1 > x0 and y1 > y0:
+                words += recognize_unique(clean[y0:y1, x0:x1], (x0, y0), scale=3, psm=7)
+            # A numeral often touches a circle. Erasing the whole disk
+            # destroys that numeral, so retry actual glyph rows from the
+            # original ink and a stroke-only mask, keeping full geometry.
+            for mask in fallback_masks:
+                if x1 > x0 and y1 > y0:
+                    words += recognize_unique(mask[y0:y1, x0:x1], (x0, y0), scale=4, psm=7)
+                    # An upper crop can contain a second row of unrelated
+                    # hatching. Sparse-text mode plus a small opening
+                    # separates the digits from circle remnants/JPEG ink.
+                    opened = cv2.morphologyEx(mask[y0:y1, x0:x1], cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+                    words += recognize_unique(opened, (x0, y0), scale=4, psm=11)
+                for left, top, right, bottom in glyph_rows(mask, point, radius):
+                    words += recognize_unique(mask[top:bottom, left:right], (left, top), scale=max(2, 48/(bottom-top)), psm=7)
+            if shades is not None and not any(word['confidence'] > 90 and own(word) for word in words):
+                # Digits some sixteen pixels tall on a recompressed copy
+                # are ragged once cut to a mask. Their shades of ink,
+                # enlarged and smoothed, keep the strokes: read the rows
+                # of glyphs nearest this ring from those instead.
+                seen_shade = set()
+                for mask in stroke_masks:
+                    for left, top, right, bottom in glyph_rows(mask, point, radius)[:3]:
+                        box_key = (left, top, right, bottom)
+                        if box_key in seen_shade:
+                            continue
+                        seen_shade.add(box_key)
+                        l0, t0 = max(0, left-3), max(0, top-3)
+                        words += number_words(shades[t0:bottom+3, l0:right+3], executable, None, (l0, t0),
+                                              scale=64/max(1, bottom-t0-3), psm=7, smooth=1.2)
+        options = []
+        for word in words:
+            dist = np.linalg.norm(word['center']-point)
+            if dist > radius*4.8 or not own(word):
+                continue
+            score = (100-word['confidence'])/8+dist/max(1, radius)
+            options.append((score, word['label'], word['confidence'], word['box']))
+        # A lone digit beside a longer number is a fragment of it.
+        if any(len(option[1]) > 1 for option in options):
+            options = [option for option in options if len(option[1]) > 1]
+        return control['id'], options
+
+    eligible_controls = [c for c in controls if c['id'] in eligible]
+    readings = {}
+    if workers > 1 and len(eligible_controls) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(eligible_controls))) as pool:
+            results = list(pool.map(read_one, eligible_controls))
+    else:
+        results = [read_one(c) for c in eligible_controls]
+    by_id = {c['id']: c for c in eligible_controls}
+    for cid, options in results:
+        if options:
+            _, label, confidence, box = min(options)
+            by_id[cid].update(label=label, labelSource='tesseract', labelConfidence=round(confidence/100, 3), labelPixelBox=box)
+            readings[cid] = options
     # A number is printed once on a map. Compression can make the broad ink
     # of a 5 read as a 6 with more confidence than the clean reading: where
     # two targets end up with one number, a target whose own digits were also

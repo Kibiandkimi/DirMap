@@ -26,17 +26,20 @@ from .earth_banks import detect_earth_banks
 from .footpaths import detect_footpaths, solid_area, solid_roofs
 from .legend import neutral as neutralise_sheet
 from .undergrowth import detect_undergrowth
+from . import photo_sheet
 
 
 def read_image(path, target_size=None):
     return read_map_image(path, target_size)[0]
 
 
-def colour_masks(image):
+def colour_masks(image, printed_course=False):
     b, g, r = (channel.astype(np.int16) for channel in cv2.split(image))
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     h, s, v = cv2.split(hsv)
     purple = ((r-g > 22) & (b-g > 18) & (r > 85) & (b > 75)).astype(np.uint8)*255
+    if printed_course:
+        purple = cv2.bitwise_or(purple, photo_sheet.printed_course_mask(image))
     water = (((b-r > 24) & (g-r > 15) & (g > 95) & (h > 78) & (h < 111)) & (purple == 0)).astype(np.uint8)*255
     # The supplied roof fill straddles V=179 after JPEG compression (and
     # after removing purple overprint). A cutoff at that value breaks a
@@ -54,18 +57,24 @@ def colour_masks(image):
     # print (RGB about 164, 180, 25). Saturation must not exempt it from this
     # rule. Bright vegetation is greener (H about 55) or brighter (V >= 216).
     olive = ((h >= 22) & (h <= 39) & (s > 62) & (v < 216) & (v > 90)).astype(np.uint8)*255
-    ink_threshold = max(45., float(np.percentile(s[purple > 0], 90))*.55) if np.any(purple) else 100.
-    course_ink = purple & ((s >= ink_threshold).astype(np.uint8)*255)
-    # How strongly each pixel is course ink, for reading small numbers: on a
-    # recompressed copy the cut masks above leave ragged digits.
-    course_shades = np.clip((np.minimum(r-g, b-g)-12)*(255/70), 0, 255).astype(np.uint8)
+    if printed_course:
+        course_ink = purple
+        course_shades = photo_sheet.printed_course_shades(image)
+        course_text = purple
+    else:
+        ink_threshold = max(45., float(np.percentile(s[purple > 0], 90))*.55) if np.any(purple) else 100.
+        course_ink = purple & ((s >= ink_threshold).astype(np.uint8)*255)
+        # How strongly each pixel is course ink, for reading small numbers: on a
+        # recompressed copy the cut masks above leave ragged digits.
+        course_shades = np.clip((np.minimum(r-g, b-g)-12)*(255/70), 0, 255).astype(np.uint8)
+        course_text = cv2.bitwise_and(purple, (s >= 100).astype(np.uint8)*255)
     return dict(purple=purple, water=water, building=building, green=green,
                 dark_green=dark_green, black=black, olive=olive,
                 course_ink=course_ink, course_shades=course_shades,
-                course_text=cv2.bitwise_and(purple, (s >= 100).astype(np.uint8)*255))
+                course_text=course_text)
 
 
-def north_guides(mask, native):
+def north_guides(mask, native, thin=None):
     """Find a repeated parallel guide family even on a photo montage.
 
     A map may occupy only part of the upload. Requiring each guide to span
@@ -75,7 +84,8 @@ def north_guides(mask, native):
     """
     height, width = mask.shape
     guides = np.zeros_like(mask)
-    lines = cv2.HoughLinesP(mask, 1, np.pi/720, threshold=max(60, int(height*.12)),
+    source = mask if thin is None else thin
+    lines = cv2.HoughLinesP(source, 1, np.pi/720, threshold=max(60, int(height*.12)),
                             minLineLength=max(150, int(height*.25)), maxLineGap=max(8, int(height*.06)))
     candidates = []
     for line in lines[:, 0] if lines is not None else []:
@@ -228,7 +238,9 @@ def water_obstacles(mask):
     """Keep water bodies and narrow streams, removing evidenced north guides."""
     native = native_stroke(mask.shape)
     bodies = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((native, native), np.uint8))
-    guides = north_guides(mask, native)
+    interior = cv2.erode(bodies, np.ones((3, 3), np.uint8))
+    thin = cv2.bitwise_and(mask, cv2.bitwise_not(interior))
+    guides = north_guides(mask, native, thin=thin)
     # Wide blue bodies survive even where a magnetic-north line crosses them.
     return cv2.bitwise_or(bodies, cv2.bitwise_and(mask, cv2.bitwise_not(guides)))
 
@@ -395,19 +407,32 @@ def refine_circle(ink, pixel, radius):
         points = centre+directions[:, None, :]*distances[None, :, None]
         samples = cv2.remap(ink, points[:, :, 0].astype(np.float32), points[:, :, 1].astype(np.float32),
                             cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT)
-        midpoints, sectors = [], []
-        for index, row in enumerate(samples):
-            changes = np.diff(np.r_[False, row > 0, False].astype(int))
-            runs = [(a, b) for a, b in zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1))
-                    if a > 0 and b < len(distances) and (b-a)*.5 <= max(4., radius*.18)]
-            if not runs:
-                continue
-            a, b = min(runs, key=lambda r: abs(np.mean(distances[r[0]:r[1]])-radius))
-            midpoints.append(centre+directions[index]*np.mean(distances[a:b]))
-            sectors.append(index//90)
-        if len(midpoints) < 240 or min(np.bincount(sectors, minlength=4)) < 45:
+        padded = np.zeros((360, len(distances)+2), dtype=np.int8)
+        padded[:, 1:-1] = samples > 0
+        diff = np.diff(padded, axis=1)
+        sr, sc = np.nonzero(diff == 1)
+        _, ec = np.nonzero(diff == -1)
+        max_thick = max(4., radius*.18)
+        keep = (sc > 0) & (ec < len(distances)) & ((ec-sc)*.5 <= max_thick)
+        sr, sc, ec = sr[keep], sc[keep], ec[keep]
+        if not len(sr):
             return pixel, original_radius
-        local = np.asarray(midpoints)-centre
+        mids = .5*(distances[sc]+distances[ec-1])
+        errs = np.abs(mids-radius)
+        # Group runs by ray index (sr is non-decreasing) and pick the run nearest `radius`.
+        breaks = np.flatnonzero(np.r_[True, sr[1:] != sr[:-1]])
+        chosen_rays = sr[breaks]
+        best_mids = np.empty(len(breaks), dtype=float)
+        ends = np.r_[breaks[1:], len(sr)]
+        for k, (start_i, end_i) in enumerate(zip(breaks.tolist(), ends.tolist())):
+            if end_i-start_i == 1:
+                best_mids[k] = mids[start_i]
+            else:
+                best_mids[k] = mids[start_i+int(np.argmin(errs[start_i:end_i]))]
+        sectors = chosen_rays//90
+        if len(chosen_rays) < 240 or min(np.bincount(sectors, minlength=4)) < 45:
+            return pixel, original_radius
+        local = directions[chosen_rays]*best_mids[:, None]
         for _ in range(3):
             fit = np.linalg.lstsq(np.column_stack((2*local, np.ones(len(local)))),
                                   np.sum(local*local, axis=1), rcond=None)[0]
@@ -482,22 +507,23 @@ def ring_candidates(mask, scale, occluded=None, known=(), gap_radius=None):
         return []
     candidates = []
     theta = np.linspace(0, 2*np.pi, 120, endpoint=False)
+    cos_t, sin_t = np.cos(theta), np.sin(theta)
     # Where dark lines may hide the ring, they may also carry it.
     support = mask > 0 if occluded is None else (mask > 0) | occluded
     seen = np.array([c['pixel'] for c in known]).reshape(-1, 2)*scale
+    h_mask, w_mask = mask.shape
+    rough_offsets = np.array([-3., 0., 3.])[:, None]
     for x, y, radius in circles[0]:
-        if x-radius < 0 or y-radius < 0 or x+radius >= mask.shape[1] or y+radius >= mask.shape[0]:
+        if x-radius < 0 or y-radius < 0 or x+radius >= w_mask or y+radius >= h_mask:
             continue
         if len(seen) and np.min(np.hypot(*(seen-[x, y]).T)) < radius*.8:
             continue
         # Most Hough votes in text and hatching are not rings. Reject poor
         # seeds cheaply before the more precise centre/radius refinement.
-        rough = []
-        for offset in (-3., 0., 3.):
-            xx = np.clip(np.rint(x+(radius+offset)*np.cos(theta)).astype(int), 0, mask.shape[1]-1)
-            yy = np.clip(np.rint(y+(radius+offset)*np.sin(theta)).astype(int), 0, mask.shape[0]-1)
-            rough.append(distance[yy, xx])
-        if np.mean(np.min(rough, axis=0) < 3) < .65:
+        rr = radius+rough_offsets
+        xx = np.clip(np.rint(x+rr*cos_t).astype(int), 0, w_mask-1)
+        yy = np.clip(np.rint(y+rr*sin_t).astype(int), 0, h_mask-1)
+        if np.mean(np.min(distance[yy, xx], axis=0) < 3) < .65:
             continue
         # Refine the Hough radius and centre on the original ink. A one-pixel
         # error can suppress a genuine thin circle at this working scale.
@@ -505,28 +531,25 @@ def ring_candidates(mask, scale, occluded=None, known=(), gap_radius=None):
         radius_shifts = np.linspace(-min(3., radius*.15), min(3., radius*.15), 7)
         # Every shifted ring at once, in (x, y, radius) order: the first best wins.
         delta_x, delta_y, delta_r = (grid.ravel() for grid in np.meshgrid(shifts, shifts, radius_shifts, indexing='ij'))
-        ring_x = np.rint((x+delta_x)[:, None]+(radius+delta_r)[:, None]*np.cos(theta)).astype(int)
-        ring_y = np.rint((y+delta_y)[:, None]+(radius+delta_r)[:, None]*np.sin(theta)).astype(int)
-        inside = (ring_x.min(axis=1) >= 0) & (ring_y.min(axis=1) >= 0) & (ring_x.max(axis=1) < mask.shape[1]) & (ring_y.max(axis=1) < mask.shape[0])
+        ring_x = np.rint((x+delta_x)[:, None]+(radius+delta_r)[:, None]*cos_t).astype(int)
+        ring_y = np.rint((y+delta_y)[:, None]+(radius+delta_r)[:, None]*sin_t).astype(int)
+        inside = (ring_x.min(axis=1) >= 0) & (ring_y.min(axis=1) >= 0) & (ring_x.max(axis=1) < w_mask) & (ring_y.max(axis=1) < h_mask)
         if not inside.any():
             continue
-        values = np.where(inside, support[np.clip(ring_y, 0, mask.shape[0]-1), np.clip(ring_x, 0, mask.shape[1]-1)].mean(axis=1), -1.)
+        values = np.where(inside, support[np.clip(ring_y, 0, h_mask-1), np.clip(ring_x, 0, w_mask-1)].mean(axis=1), -1.)
         best = int(np.argmax(values))
         x, y, radius = float(x+delta_x[best]), float(y+delta_y[best]), float(radius+delta_r[best])
-        if radius < min_radius or x-radius < 2 or y-radius < 2 or x+radius >= mask.shape[1]-2 or y+radius >= mask.shape[0]-2:
+        if radius < min_radius or x-radius < 2 or y-radius < 2 or x+radius >= w_mask-2 or y+radius >= h_mask-2:
             continue
-        offsets = np.linspace(-min(2., radius*.08), min(2., radius*.08), 5)
-        samples = []
-        for delta in offsets:
-            xx = np.clip(np.rint(x+(radius+delta)*np.cos(theta)).astype(int), 0, mask.shape[1]-1)
-            yy = np.clip(np.rint(y+(radius+delta)*np.sin(theta)).astype(int), 0, mask.shape[0]-1)
-            samples.append(distance[yy, xx])
-        covered = np.min(samples, axis=0) < max(.8, min(1.2, radius*.045))
+        offsets = np.linspace(-min(2., radius*.08), min(2., radius*.08), 5)[:, None]
+        xx = np.clip(np.rint(x+(radius+offsets)*cos_t).astype(int), 0, w_mask-1)
+        yy = np.clip(np.rint(y+(radius+offsets)*sin_t).astype(int), 0, h_mask-1)
+        covered = np.min(distance[yy, xx], axis=0) < max(.8, min(1.2, radius*.045))
         hidden = np.zeros_like(covered)
         if occluded is not None:
             # A dark path printed across the ring hides it; judge the rest.
-            ring_x = np.clip(np.rint(x+radius*np.cos(theta)).astype(int), 0, mask.shape[1]-1)
-            ring_y = np.clip(np.rint(y+radius*np.sin(theta)).astype(int), 0, mask.shape[0]-1)
+            ring_x = np.clip(np.rint(x+radius*cos_t).astype(int), 0, w_mask-1)
+            ring_y = np.clip(np.rint(y+radius*sin_t).astype(int), 0, h_mask-1)
             hidden = occluded[ring_y, ring_x] & ~covered
             if hidden.mean() > .15:
                 continue
@@ -536,12 +559,10 @@ def ring_candidates(mask, scale, occluded=None, known=(), gap_radius=None):
         inner = mask[max(0, round(y)-inner_r):round(y)+inner_r,
                      max(0, round(x)-inner_r):round(x)+inner_r]
         density = np.mean(inner > 0) if inner.size else 1
-        ring_samples = []
-        for delta in (-1, 0, 1):
-            xx = np.rint(x+(radius+delta)*np.cos(theta)).astype(int)
-            yy = np.rint(y+(radius+delta)*np.sin(theta)).astype(int)
-            ring_samples.append(mask[yy, xx] > 0)
-        ring_density = float(np.mean(ring_samples))
+        d3 = np.array([-1., 0., 1.])[:, None]
+        xx = np.rint(x+(radius+d3)*cos_t).astype(int)
+        yy = np.rint(y+(radius+d3)*sin_t).astype(int)
+        ring_density = float(np.mean(mask[yy, xx] > 0))
         complete = coverage >= .94 and min(quadrants) >= .80
         partial = False
         if not complete and gap_radius is not None and .88*gap_radius <= radius/scale <= 1.12*gap_radius:
@@ -732,13 +753,46 @@ def cells_on_the_map(image, photos, controls):
     return mistaken
 
 
-def analyze(image, labeler=None):
+def analyze(image, labeler=None, *, photo_mode=None):
+    raw_photo = photo_sheet.is_photographed_sheet(image) if photo_mode is None else False
+    if raw_photo:
+        image = photo_sheet.normalize_photographed_sheet(image)
     original = image
-    photos = photo_regions(image)
+    printed_mode = bool(photo_mode or raw_photo)
+    photos = [] if printed_mode else photo_regions(image)
     image = cartographic_image(image, photos)
-    masks = colour_masks(image)
+    masks = colour_masks(image, printed_course=printed_mode)
     height, width = image.shape[:2]
-    controls = detect_controls(masks['course_ink'], image)
+    table_mask = None
+    map_body_mask = None
+    if printed_mode:
+        table_mask = photo_sheet.detect_control_table_mask(image, masks['purple'])
+        map_body_mask = photo_sheet.photographed_map_body(image, masks['purple'], table_mask)
+        if table_mask.any():
+            keep_area = cv2.bitwise_not(table_mask)
+            for key in ('purple', 'course_ink', 'course_text', 'course_shades'):
+                masks[key] = cv2.bitwise_and(masks[key], keep_area)
+        controls = detect_controls(masks['course_ink'], image)
+    else:
+        controls = detect_controls(masks['course_ink'], image)
+        # Already flat-fielded scans or photos of printed maroon course maps
+        # have very little bright RGB magenta. Only switch when the printed
+        # course detector finds a coherent repeated-radius set of rings.
+        if photo_mode is not False and len(controls) < 3 and not photos:
+            candidate_masks = colour_masks(image, printed_course=True)
+            cand_table = photo_sheet.detect_control_table_mask(image, candidate_masks['purple'])
+            cand_ink = cv2.bitwise_and(candidate_masks['course_ink'], cv2.bitwise_not(cand_table)) if cand_table.any() else candidate_masks['course_ink']
+            cand_controls = detect_controls(cand_ink, image)
+            if len(cand_controls) >= 3 and repeated_ring_radius(cand_controls) is not None:
+                printed_mode = True
+                masks = candidate_masks
+                table_mask = cand_table
+                if table_mask.any():
+                    keep_area = cv2.bitwise_not(table_mask)
+                    for key in ('purple', 'course_ink', 'course_text', 'course_shades'):
+                        masks[key] = cv2.bitwise_and(masks[key], keep_area)
+                map_body_mask = photo_sheet.photographed_map_body(image, masks['purple'], table_mask)
+                controls = cand_controls
     mistaken = cells_on_the_map(original, photos, controls)
     if mistaken:
         photos = [photo for photo in photos if not any(photo is other for other in mistaken)]
@@ -746,21 +800,31 @@ def analyze(image, labeler=None):
             photo['id'] = f'photo-{index+1}'
         del masks
         image = cartographic_image(original, photos)
-        masks = colour_masks(image)
+        masks = colour_masks(image, printed_course=printed_mode)
         controls = detect_controls(masks['course_ink'], image)
     initial_count = len(photos)
-    photos = numbered_panels(original, photos, controls)
-    photos = fill_panel_gaps(original, photos, controls)
+    if not printed_mode:
+        photos = numbered_panels(original, photos, controls)
+        photos = fill_panel_gaps(original, photos, controls)
     if len(photos) != initial_count:
         del masks
         image = cartographic_image(original, photos)
-        masks = colour_masks(image)
+        masks = colour_masks(image, printed_course=printed_mode)
     outside = []
-    if len(photos) >= 3:
+    if printed_mode and map_body_mask is not None:
+        away = cv2.distanceTransform(255-map_body_mask, cv2.DIST_L2, 3)
+        kept, dropped = [], []
+        for control in controls:
+            cx, cy = control['pixel']
+            row = min(height-1, max(0, int(cy)))
+            col = min(width-1, max(0, int(cx)))
+            (kept if away[row, col] <= control['radiusPx']*1.5 else dropped).append(control)
+        controls, outside = kept, dropped
+    elif len(photos) >= 3:
         controls, outside = rings_on_map(image, controls)
     classify_course_symbols(masks['course_ink'], controls)
     ocr = labeler(masks['purple'], controls, masks['course_text'], masks['course_shades']) if labeler else None
-    if labeler:
+    if labeler and not printed_mode:
         label_photos(original, photos, controls)
         readmitted = numbered_rings(outside, controls, photos, masks, labeler) if outside else []
         if readmitted:
@@ -784,13 +848,33 @@ def analyze(image, labeler=None):
                 masks = colour_masks(image)
         label_last_photo(photos, controls)
     link_photos(photos, controls)
-    features = registration_features(image, controls, masks)
+    if printed_mode and map_body_mask is not None:
+        # Keep crumpled margins, North arrows and control-description tables
+        # from generating spurious buildings or contaminating registration.
+        outside_body = cv2.dilate(map_body_mask, np.ones((31, 31), np.uint8)) == 0
+        if table_mask is not None and table_mask.any():
+            outside_body |= table_mask > 0
+        map_image = image.copy()
+        map_image[outside_body] = 255
+        map_masks = {key: np.where(outside_body, np.uint8(0), val) for key, val in masks.items()}
+        features = registration_features(map_image, controls, map_masks)
+        del map_image, map_masks
+    else:
+        outside_body = None
+        features = registration_features(image, controls, masks)
     annotations = annotation_mask(masks['purple'], controls, masks['course_text'])
     restrictions = purple_restrictions(masks['purple'], controls, annotations)
     recovered, hidden, continued_barriers = restore(image, masks['purple'], annotations, restrictions, masks['black'], controls)
-    terrain_masks = colour_masks(recovered)
+    terrain_masks = colour_masks(recovered, printed_course=printed_mode)
     for kind in ('purple', 'course_ink', 'course_text', 'course_shades'):
         del terrain_masks[kind]  # course ink was separated above
+    if outside_body is not None:
+        for kind in ('water', 'building', 'dark_green', 'olive', 'black', 'green'):
+            terrain_masks[kind][outside_body] = 0
+            masks[kind][outside_body] = 0
+        restrictions[outside_body] = 0
+        hidden[outside_body] = 0
+        continued_barriers[outside_body] = 0
     lower_stripes, lower_area, lower_features = lower_level_hatching(recovered, controls)
     # Only traversal changes. Registration keeps the full building outline,
     # which is what a reference footprint over a passable lower level shows.
@@ -888,6 +972,8 @@ def analyze(image, labeler=None):
         hard = cv2.bitwise_or(hard, terrain_masks[kind])
     hard = cv2.bitwise_or(hard, restrictions)
     unknown_ink = cv2.bitwise_and(masks['purple'], cv2.bitwise_not(cv2.bitwise_or(annotations, hidden)))
+    if outside_body is not None:
+        unknown_ink[outside_body] = 0
     del annotations
     hard = cv2.bitwise_or(hard, unknown_ink)
     protected = buildings | water_regions | terrain_masks['dark_green'] | terrain_masks['olive'] | restrictions | unknown_ink | point_protection
@@ -943,9 +1029,15 @@ def analyze(image, labeler=None):
     paving = (surface_h <= 30) & (surface_s >= 12) & (surface_s <= 110) & (surface_v >= 205) & (costs > 0)
     open_ground = (surface_v >= 205) & ((surface_h < 32) | (surface_s < 55)) & (costs > 0)
     del surface_h, surface_s, surface_v, recovered
-    contours = extract_contours(image, controls)
+    if outside_body is not None:
+        contour_source = image.copy()
+        contour_source[outside_body] = 255
+        contours = extract_contours(contour_source, controls)
+        del contour_source
+    else:
+        contours = extract_contours(image, controls)
     del image
-    return {'width': width, 'height': height, 'controls': controls, 'features': features, 'sheetPhotos': photos,
+    result = {'width': width, 'height': height, 'controls': controls, 'features': features, 'sheetPhotos': photos,
             'contours': contours,
             'terrainFeatures': [{'kind': 'stairs', **feature} for feature in stair_features]+lower_features,
             'masks': masks, 'blocked': hard, 'costs': costs,
@@ -985,9 +1077,13 @@ def analyze(image, labeler=None):
                            'stairTreadPixels': stair_tread_pixels,
                            'pavedBoundaryPixels': paved_boundary_pixels,
                            'lowerLevelHatchingPixels': lower_hatching_pixels,
+                           **({'printedCourse': True} if printed_mode else {}),
                            **({'ocr': ocr} if ocr else {})}, 'terrainSchema': TERRAIN_SCHEMA,
             'warnings': ['自动提取结果待核验：细墙、门洞、桥隧层级及紫色禁区可能存在歧义。',
                          '控制点编号需核对；圈心和到访位置分别保存。']}
+    if outside_body is not None:
+        result['cartographicMask'] = ~outside_body
+    return result
 
 
 def save_analysis(result, directory):

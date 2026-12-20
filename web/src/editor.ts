@@ -85,7 +85,7 @@ export class PixelEditor {
     const stairToggle = this.dialog.querySelector<HTMLInputElement>('#editor-stairs');
     if (stairToggle) stairToggle.onchange = () => { this.showStairs = stairToggle.checked; this.draw(); };
     const source = this.state.sourceImage;
-    const transformed = source && (source.resized || source.exifOrientation !== 1);
+    const transformed = source && (source.resized || source.exifOrientation !== 1 || !!source.autoRotationDeg || !!source.photoEnhanced || !!source.sourceFormat);
     this.image.onload = () => this.draw();
     this.image.src = mapAssetUrl(this.state, transformed ? 'working.jpg' : 'original', !!transformed);
     this.terrain.onload = () => this.draw(); this.terrain.src = mapAssetUrl(this.state, 'terrain.png');

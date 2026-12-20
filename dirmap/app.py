@@ -16,13 +16,13 @@ from typing import Annotated, Literal
 import uuid
 
 import anyio
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
-from . import accounts, groups, photos, service, store, layers, memory, printing, progress, field_checks, sites, elevation, elevation_render, live_elevation, sheet, contours
+from . import accounts, cluster, groups, photos, service, store, layers, memory, printing, progress, field_checks, sites, elevation, elevation_render, live_elevation, sheet, contours
 from . import legend as legend_rules
 from .geometry import Frame
 from .graph import ROUTING_SCHEMA
@@ -498,7 +498,11 @@ OWNER_PATHS = re.compile(r'/api/releases/[0-9a-f]{32}/(?:session|groups|live-ele
 
 
 def access_scope(method, path):
-    """Who may call: anyone, the course's owner, or the workbench's owner."""
+    """Who may call: anyone, a compute worker, the course's owner, or the workbench's owner."""
+    if path.startswith('/api/cluster/worker/'):
+        return 'cluster'
+    if path == '/api/cluster/status' and method in ('GET', 'HEAD'):
+        return 'open'
     if path == '/api/elevation' or path.startswith('/api/elevation/'):
         return 'open' if method in ('GET', 'HEAD') else 'contributor'
     if not path.startswith(('/api/', '/assets/maps/')) or OPEN_PATHS.fullmatch(path):
@@ -525,6 +529,15 @@ async def origin_guard(request: Request, call_next):
             if urlparse(origin).netloc != request.headers.get('host'):
                 return JSONResponse(status_code=403, content={'detail': '不允许跨站修改课程'})
     scope = access_scope(request.method, request.url.path)
+    if scope == 'cluster':
+        if not cluster.enabled():
+            return JSONResponse(status_code=503, content={'detail': '未启用分布式算力节点（需配置 DIRMAP_WORKER_TOKEN）'})
+        if not cluster.verify_token(request.headers.get('authorization', '')):
+            return JSONResponse(status_code=401, content={'detail': '算力节点认证失败'})
+        response = await call_next(request)
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Cache-Control'] = 'no-store'
+        return response
     if scope != 'open':
         user = current_user(request)
         expected = request.headers.get('x-dirmap-workbench')
@@ -566,7 +579,7 @@ class AccountMiddleware:
         user = await anyio.to_thread.run_sync(accounts.session_user, token) if token else None
         scope['dirmap.user'] = user
         guard = None
-        if access_scope(scope['method'], scope['path']) != 'open':
+        if access_scope(scope['method'], scope['path']) not in ('open', 'cluster'):
             guard = (lambda: accounts.workspace_matches(user['id'], user['workspace'])) if user else (lambda: accounts.legacy_owner() is None)
         with store.using(user['workspace'] if user else store.LEGACY), store.guarded(guard):
             await self.app(scope, receive, send)
@@ -641,7 +654,7 @@ def claim_original(body: ClaimRequest, request: Request):
 
 
 @app.get('/api/health')
-def health(lng: FiniteFloat | None = None, lat: FiniteFloat | None = None):
+def health(request: Request, lng: FiniteFloat | None = None, lat: FiniteFloat | None = None):
     from datetime import date
     from pygeomag import GeoMag
     today = date.today()
@@ -652,10 +665,137 @@ def health(lng: FiniteFloat | None = None, lat: FiniteFloat | None = None):
     if 2025 <= decimal_year <= 2030:
         declination = GeoMag().calculate(glat=frame.lat, glon=frame.lng, alt=0, time=decimal_year).d
     deployment = store.read_json(store.ROOT/'deployment.json', {})
+    nodes = cluster.status(request.app.state.jobs) if hasattr(request.app.state, 'jobs') else None
     return {'status': 'ok', 'version': '0.1.0', 'frame': frame.as_dict(),
             'revision': deployment.get('revision'),
             'adminTokenRequired': bool(os.environ.get('DIRMAP_ADMIN_TOKEN')),
-            'magneticDeclinationDeg': declination, 'magneticModel': 'WMM-2025', 'modelDate': today.isoformat()}
+            'magneticDeclinationDeg': declination, 'magneticModel': 'WMM-2025', 'modelDate': today.isoformat(),
+            **({'computeNodes': {'enabled': nodes['enabled'], 'online': nodes['online'],
+                                 'compatible': nodes['compatible'], 'totalCpus': nodes['totalCpus']}} if nodes else {})}
+
+
+class WorkerHeartbeat(Model):
+    workerId: str = Field(min_length=4, max_length=64)
+    name: str = Field(min_length=1, max_length=80)
+    cpuCount: int = Field(ge=1, le=512, strict=True)
+    ramMiB: int = Field(ge=128, le=4_194_304, strict=True)
+    platform: str = Field(min_length=1, max_length=64)
+    implementation: str = Field(min_length=8, max_length=80)
+    kinds: list[str] = Field(default_factory=lambda: list(cluster.OFFLOADABLE_KINDS), max_length=32)
+    busyJobs: int = Field(default=0, ge=0, le=64, strict=True)
+    maxJobs: int = Field(default=1, ge=1, le=64, strict=True)
+
+
+class WorkerClaim(WorkerHeartbeat):
+    waitSec: FiniteFloat = Field(default=2.0, ge=0, le=5.0)
+
+
+class WorkerProgress(Model):
+    workerId: str = Field(min_length=4, max_length=64)
+    leaseToken: str = Field(min_length=16, max_length=64)
+    progress: FiniteFloat = Field(ge=0, le=100)
+    message: str = Field(default='', max_length=200)
+
+
+class WorkerFailure(Model):
+    workerId: str = Field(min_length=4, max_length=64)
+    leaseToken: str = Field(min_length=16, max_length=64)
+    error: str = Field(default='RemoteWorkerError', max_length=120)
+    message: str = Field(default='远端计算失败', max_length=500)
+    cancelled: bool = False
+
+
+@app.get('/api/cluster/status')
+def cluster_status(request: Request):
+    return JSONResponse(cluster.status(request.app.state.jobs), headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/api/cluster/worker/heartbeat')
+def worker_heartbeat(body: WorkerHeartbeat, request: Request):
+    request.app.state.jobs.heartbeat(
+        body.workerId, body.name, body.cpuCount, body.ramMiB, body.platform,
+        body.implementation, body.kinds, body.busyJobs, body.maxJobs)
+    return {'ok': True, 'serverImplementation': service.implementation_signature()}
+
+
+@app.post('/api/cluster/worker/claim')
+def worker_claim(body: WorkerClaim, request: Request):
+    queue = request.app.state.jobs
+    queue.heartbeat(body.workerId, body.name, body.cpuCount, body.ramMiB, body.platform,
+                    body.implementation, body.kinds, body.busyJobs, body.maxJobs)
+    allowed = [k for k in body.kinds if k in cluster.OFFLOADABLE_KINDS]
+    deadline = time.monotonic()+float(body.waitSec)
+    while True:
+        row = queue.claim_remote(body.workerId, body.name, body.implementation, allowed)
+        if row is not None:
+            if cluster.reconcile_recovered(queue, row):
+                continue
+            try:
+                manifest = cluster.build_job_manifest(row)
+            except Exception as exc:
+                queue.remote_finish(row['id'], body.workerId, row['lease_token'],
+                                    error=type(exc).__name__, message=str(exc))
+                raise ValueError(f'准备远端任务输入失败：{exc}') from exc
+            return {'claimed': True, **manifest}
+        remaining = deadline-time.monotonic()
+        if remaining <= 0 or queue.stop.is_set():
+            return {'claimed': False, 'serverImplementation': service.implementation_signature()}
+        queue.remote_wake.wait(min(.25, remaining))
+        queue.remote_wake.clear()
+
+
+@app.get('/api/cluster/worker/jobs/{job_id}/file')
+def worker_job_file(job_id: str, workerId: str, leaseToken: str, key: str, request: Request):
+    target = cluster.resolve_job_file(request.app.state.jobs, job_id, workerId, leaseToken, key)
+    if target is None:
+        raise HTTPException(404, '未找到任务输入文件或租约已失效')
+    return FileResponse(target, headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/api/cluster/worker/jobs/{job_id}/progress')
+def worker_job_progress(job_id: str, body: WorkerProgress, request: Request):
+    ack = request.app.state.jobs.remote_progress(job_id, body.workerId, body.leaseToken, body.progress, body.message)
+    if ack is None:
+        raise HTTPException(409, '任务租约已失效')
+    return ack
+
+
+@app.post('/api/cluster/worker/jobs/{job_id}/complete')
+async def worker_job_complete(
+    job_id: str, request: Request,
+    workerId: str = Form(...), leaseToken: str = Form(...), result: str = Form(...),
+    bundle: UploadFile | None = File(None),
+):
+    import json as _json
+    try:
+        parsed_result = _json.loads(result)
+    except ValueError as exc:
+        raise ValueError('回传结果 JSON 格式无效') from exc
+    archive_bytes = b''
+    if bundle is not None:
+        try:
+            archive_bytes = await bundle.read(cluster.MAX_BUNDLE_BYTES+1)
+            if len(archive_bytes) > cluster.MAX_BUNDLE_BYTES:
+                raise ValueError('回传产物超出 128 MiB 限制')
+        finally:
+            await bundle.close()
+    try:
+        return await anyio.to_thread.run_sync(
+            cluster.commit_remote_result, request.app.state.jobs, job_id, workerId, leaseToken, parsed_result, archive_bytes)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post('/api/cluster/worker/jobs/{job_id}/fail')
+def worker_job_fail(job_id: str, body: WorkerFailure, request: Request):
+    ok = request.app.state.jobs.remote_finish(
+        job_id, body.workerId, body.leaseToken,
+        error=None if body.cancelled else body.error,
+        message=body.message, cancelled=body.cancelled)
+    if not ok:
+        raise HTTPException(409, '任务租约已失效')
+    cluster.cleanup_manifest(job_id, body.leaseToken)
+    return {'ok': True}
 
 
 def submit_elevation_rebuild(request):
@@ -964,8 +1104,8 @@ def cancel_job(job_id: str, request: Request):
 
 @app.post('/api/maps/upload')
 async def upload(file: UploadFile = File(...), siteId: str = store.DEFAULT_SITE):
-    if Path(file.filename or '').suffix.lower() not in ('.jpg', '.jpeg', '.png'):
-        raise ValueError('请上传 JPEG 或 PNG 地图')
+    if Path(file.filename or '').suffix.lower() not in ('.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif'):
+        raise ValueError('请上传 JPEG、PNG、WebP 或 HEIC 地图')
     sites.get(siteId)
     if sum(not asset.get('builtin') for asset in store.catalog()) >= MAX_UPLOADS:
         raise ValueError(f'每个工作台最多导入 {MAX_UPLOADS} 张地图，请先删除不用的地图')

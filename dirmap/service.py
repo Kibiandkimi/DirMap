@@ -27,7 +27,8 @@ from .ocr import label_controls
 from .registration import auto_register, extend_transfer_boundary, manual_register, recover_boundary_buildings, register_to_map, warp_overlay
 from . import store, graph_cache, comparisons, layers, sites, elevation, elevation_routing, travel, legend as legend_rules
 from .protocol import ROUTING_SCHEMA
-from .images import read_map_image
+from .images import read_map_image, _working_to_source
+from . import photo_sheet
 from .recognition import reconcile_controls
 from .sheet import cartographic_image, link_photos, save_photos, reconcile_photos
 from .network_registration import road_network_register
@@ -242,6 +243,26 @@ def process_asset(asset_id, progress=lambda p, m: None, expected_version=None, o
         return _process_asset(asset_id, progress, Path(directory), previous, operation_id, preserve_edits, preserve_registration)
 
 
+def read_working_image(asset, state=None):
+    """Read the sheet in its saved working pixel frame (including photo enhancement & rotation)."""
+    source_info = (state or {}).get('sourceImage') or {}
+    if state is not None and (source_info.get('photoEnhanced') or source_info.get('autoRotationDeg')):
+        try:
+            working = store.artifact_path(state, 'working.jpg')
+        except FileNotFoundError:
+            working = None
+        if working is not None and working.is_file():
+            image = cv2.imread(str(working), cv2.IMREAD_COLOR)
+            if image is not None and image.shape[1::-1] == (state['width'], state['height']):
+                return image
+    rotation = int(source_info.get('autoRotationDeg') or 0)
+    size = (state['width'], state['height']) if state else None
+    image, _ = read_map_image(asset['path'], size, extra_rotation=rotation)
+    if source_info.get('photoEnhanced') and photo_sheet.is_photographed_sheet(image):
+        image = photo_sheet.normalize_photographed_sheet(image)
+    return image
+
+
 def refresh_ocr(asset_id):
     state = store.get_state(asset_id)
     if not state:
@@ -250,7 +271,8 @@ def refresh_ocr(asset_id):
     if state['sourceHash'] != asset['sha256']:
         raise ValueError('原图已改变，请重新识别整图')
     before = copy.deepcopy(state)
-    masks = colour_masks(cartographic_image(read_image(asset['path'], (state['width'], state['height'])), state.get('sheetPhotos', [])))
+    printed = bool((state.get('statistics') or {}).get('printedCourse') or ((state.get('sourceImage') or {}).get('photoEnhanced')))
+    masks = colour_masks(cartographic_image(read_working_image(asset, state), state.get('sheetPhotos', [])), printed_course=printed)
     state['statistics']['ocr'] = label_controls(masks['purple'], state['controls'], masks['course_text'], masks['course_shades'])
     link_photos(state.get('sheetPhotos', []), state['controls'])
     if state == before:
@@ -276,8 +298,9 @@ def refresh_terrain(asset_id, expected_version=None, progress=lambda p, m: None,
         raise ValueError('原图已改变，请重新识别整图')
     before = state['version']; before_stamp = editing_stamp(state); started = time.perf_counter()
     progress(10, '分离紫色课程标记，恢复被遮挡的水体、建筑与围墙')
-    image = read_image(asset['path'], (state['width'], state['height']))
-    result = analyze(image, labeler=label_controls)
+    image = read_working_image(asset, state)
+    photo_mode = True if (state.get('sourceImage') or {}).get('photoEnhanced') else None
+    result = analyze(image, labeler=label_controls, photo_mode=photo_mode)
     state['sheetPhotos'] = reconcile_photos(result['sheetPhotos'], state.get('sheetPhotos', []), state['controls'])
     with tempfile.TemporaryDirectory(prefix='.terrain-', dir=store.asset_dir(asset_id)) as temporary:
         directory = Path(temporary)
@@ -331,6 +354,9 @@ def geographic_registration(image, result, reference, places=None):
 def _geographic_registration(image, result, reference, places):
     failures = []
     cartography = cartographic_image(image, result['sheetPhotos'])
+    if result.get('cartographicMask') is not None:
+        cartography = cartography.copy()
+        cartography[~result['cartographicMask']] = 255
     from .registration_hints import correct_exposure, prepare_scale_hints
     image, cartography, result, exposure = correct_exposure(image, cartography, result)
     cartography, result, hints = prepare_scale_hints(cartography, result)
@@ -384,7 +410,9 @@ def _geographic_registration(image, result, reference, places):
     except ValueError as exc:
         failures.append(str(exc))
     try:
-        reg, quality = global_registration.register(image, cartography, result, reference, established=established, prepared_hints=hints)
+        reg, quality = global_registration.register(
+            image, cartography, result, reference, established=established, prepared_hints=hints,
+            allow_turned=not bool(result.get('orientationConfirmed')))
     except global_registration.NoEvidence as exc:
         # Nothing on the sheet can be compared with the place; only a
         # seeded result remains, as before the global check existed.
@@ -426,9 +454,33 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
         if registration_stale(previous):
             raise ValueError('基准图配准已变化，请先重新配准当前图幅')
     size = (previous['width'], previous['height']) if keep else None
-    image, image_info = read_map_image(asset['path'], size)
+    prev_source = (previous.get('sourceImage') or {}) if keep else {}
+    prev_rotation = int(prev_source.get('autoRotationDeg') or 0)
+    image, image_info = read_map_image(asset['path'], size, extra_rotation=prev_rotation)
+    photo_mode = None
+    if keep and prev_source.get('photoEnhanced'):
+        photo_mode = True
+        if photo_sheet.is_photographed_sheet(image):
+            image = photo_sheet.normalize_photographed_sheet(image)
+        image_info['photoEnhanced'] = True
+    elif not keep:
+        progress(5, '检查拍摄光照与纸张朝向')
+        image, photo_meta = photo_sheet.prepare_photo_sheet(image)
+        if photo_meta['photoEnhanced']:
+            photo_mode = True
+            image_info['photoEnhanced'] = True
+            if photo_meta.get('orientationConfirmed'):
+                image_info['orientationConfirmed'] = True
+            rot = photo_meta['autoRotationDeg']
+            if rot:
+                image_info['autoRotationDeg'] = rot
+                image_info['workingSize'] = [image.shape[1], image.shape[0]]
+                ow, oh = image_info['orientedSourceSize']
+                image_info['workingToSource'] = _working_to_source(ow, oh, image.shape[1], image.shape[0], rot)
     progress(10, '提取控制圈、建筑、水体与通行候选')
-    result = analyze(image, labeler=label_controls)
+    result = analyze(image, labeler=label_controls, photo_mode=photo_mode)
+    if image_info.get('orientationConfirmed'):
+        result['orientationConfirmed'] = True
     result['sheetPhotos'] = reconcile_photos(result['sheetPhotos'], previous.get('sheetPhotos', []) if keep else [], result['controls'])
     save_analysis(result, directory)
     # Matching needs only the source image and observed features. These
@@ -438,7 +490,9 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
     for key in ('masks', 'blocked', 'costs', 'semantics'):
         result.pop(key, None)
     save_photos(image, result['sheetPhotos'], directory)
-    if image_info['resized'] or image_info['exifOrientation'] != 1:
+    if (image_info['resized'] or image_info['exifOrientation'] != 1
+            or image_info.get('autoRotationDeg') or image_info.get('photoEnhanced')
+            or image_info.get('sourceFormat')):
         cv2.imwrite(str(directory/'working.jpg'), image, [cv2.IMWRITE_JPEG_QUALITY, 94])
     progress(35, f'匹配{site["name"]}参照与同一场地的其他原图')
     reg, quality = None, None
@@ -456,6 +510,8 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
             reg, quality, failures = geographic_registration(image, result, sites.reference(site['id'], frame), places)
         except ValueError as exc:
             failures.append(str(exc))
+    result.pop('cartographicMask', None)
+    result.pop('orientationConfirmed', None)
     # Prefer direct geographic evidence. A low-resolution copy may inherit
     # more reliable detail from a higher-resolution source of the same map.
     bases = [] if keep_registration else [a for a in store.catalog() if a['id'] != asset_id and store.site_of(a) == site['id']]
@@ -490,7 +546,7 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
                     if reg.forward(pixels)[1].all():
                         break
             candidate, info = register_to_map(cartographic_image(image, result['sheetPhotos']),
-                                               cartographic_image(read_image(base['path'], (state['width'], state['height'])), state.get('sheetPhotos', [])), Registration.from_dict(state['registration']),
+                                               cartographic_image(read_working_image(base, state), state.get('sheetPhotos', [])), Registration.from_dict(state['registration']),
                                                base['id'], state['quality'])
             candidate, info = extend_transfer_boundary(candidate, info, geographic_quality)
             old_coverage = int(reg.forward(pixels)[1].sum()) if reg else 0
@@ -817,7 +873,7 @@ def sheet_legend(state):
         masks = {kind: artifact[kind] for kind in ('paved', 'open_ground', 'stairs', 'lower_level',
                                                    'footpath', 'undergrowth', 'earth_bank') if kind in artifact}
         fixed = {item['id']: int(np.count_nonzero(artifact[item['id']])) for item in legend_rules.FIXED if item['id'] in artifact}
-    image = read_image(store.get_asset(state['assetId'])['path'], (state['width'], state['height']))
+    image = read_working_image(store.get_asset(state['assetId']), state)
     classes = legend_rules.classify(costs, masks, image, radius=radius)
     metadata = {'colours': legend_rules.swatches(classes, image), 'fixed': fixed}
     del image, costs, masks
@@ -1266,7 +1322,7 @@ def apply_anchors(asset_id, anchors, expected_version=None, operation_id=None):
 
 def _apply_registration(asset_id, state, reg, quality, operation_id, conflict):
     frame = Frame.of(state)
-    image = read_image(store.get_asset(asset_id)['path'], (state['width'], state['height']))
+    image = read_working_image(store.get_asset(asset_id), state)
     state['registration'] = reg.as_dict()
     state['quality'] = quality
     if not quality.get('chosenPlace'):

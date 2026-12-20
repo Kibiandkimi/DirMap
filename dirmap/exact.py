@@ -5,6 +5,7 @@ An existing feasible route survives a timeout, including model construction.
 """
 
 import math
+import os
 import time
 
 import numpy as np
@@ -52,7 +53,12 @@ def _run(model, deadline):
         return None, cp_model.UNKNOWN
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = remaining
-    solver.parameters.num_search_workers = 2
+    raw_threads = os.environ.get('DIRMAP_THREADS')
+    try:
+        workers = int(raw_threads) if raw_threads else min(8, os.cpu_count() or 2)
+    except ValueError:
+        workers = min(8, os.cpu_count() or 2)
+    solver.parameters.num_search_workers = max(1, min(8, workers))
     solver.parameters.random_seed = 7
     # OR-Tools 9.15's presolve may enumerate a huge union of reachable integer
     # sums for millisecond route expressions before checking its wall timer.

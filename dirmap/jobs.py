@@ -1,7 +1,9 @@
-"""Small durable queue with a single OS-locked worker per data directory.
+"""Small durable queue with a single OS-locked worker per data directory and optional remote compute workers.
 
 SQLite stores serializable inputs and results. Recovery requires obtaining
-the exclusive worker lock: a slow job is never stolen because of a timeout.
+the exclusive worker lock: a slow local job is never stolen because of a timeout.
+Remote compute nodes use renewable leases; if a remote worker disconnects its
+lease expires and the job automatically falls back to another node or the local server.
 The handler reconciles its atomic commit receipt before replaying any work.
 """
 from contextlib import contextmanager
@@ -9,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -23,6 +26,8 @@ CANCELLED = 'JobCancelled'
 # One account cannot fill the single worker's queue for everybody else; the
 # original single-teacher workbench keeps its previous behaviour.
 MAX_ACTIVE_PER_WORKSPACE = 4
+REMOTE_NODE_TTL_SEC = 25.0
+REMOTE_LEASE_SEC = 45.0
 
 
 class JobCancelled(Exception):
@@ -31,6 +36,14 @@ class JobCancelled(Exception):
 
 def encode(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+
+
+def _remote_grace_sec():
+    raw = os.environ.get('DIRMAP_REMOTE_GRACE_SEC', '2.0')
+    try:
+        return max(0., min(30., float(raw)))
+    except ValueError:
+        return 2.0
 
 
 class JobQueue:
@@ -45,6 +58,7 @@ class JobQueue:
         self.last_maintenance = None
         self.stop = threading.Event()
         self.wake = threading.Event()
+        self.remote_wake = threading.Event()
         self.thread = None
         with self.database() as db:
             db.executescript('''
@@ -65,15 +79,31 @@ class JobQueue:
                     request_id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
                     kind TEXT NOT NULL, asset_id TEXT NOT NULL, payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS compute_nodes (
+                    worker_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    cpu_count INTEGER NOT NULL,
+                    ram_mib INTEGER NOT NULL,
+                    platform TEXT NOT NULL,
+                    implementation TEXT NOT NULL,
+                    kinds TEXT NOT NULL,
+                    busy_jobs INTEGER NOT NULL DEFAULT 0,
+                    max_jobs INTEGER NOT NULL DEFAULT 1,
+                    last_seen_at REAL NOT NULL
+                );
             ''')
-            # Older databases gain the cancellation and retention markers and
-            # the owning workbench ('' is the original one). Another server
-            # process may be upgrading the same file.
+            # Older databases gain the cancellation, retention, workspace and
+            # remote-worker lease columns. Another server process may be
+            # upgrading the same file.
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}
             for column in ('cancel_requested', 'result_pruned'):
                 if column not in columns:
                     db.execute(f'ALTER TABLE jobs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0')
+            for column, spec in (('worker_id', 'TEXT'), ('worker_name', 'TEXT'),
+                                 ('lease_expires_at', 'REAL'), ('lease_token', 'TEXT')):
+                if column not in columns:
+                    db.execute(f'ALTER TABLE jobs ADD COLUMN {column} {spec}')
             for table in ('jobs', 'submissions'):
                 if 'workspace' not in {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN workspace TEXT NOT NULL DEFAULT ''")
@@ -100,6 +130,8 @@ class JobQueue:
                   'createdAt': row['created_at'], 'startedAt': row['started_at'],
                   'finishedAt': row['finished_at'], 'attempts': row['attempts'],
                   'recovered': bool(row['recovered'])}
+        if row['worker_name']:
+            result['workerName'] = row['worker_name']
         if row['error']:
             result['error'] = row['error']
         if row['error'] == CANCELLED:
@@ -117,6 +149,11 @@ class JobQueue:
         with self.database() as db:
             row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
             return self.public(row if row is not None and workspace in (None, row['workspace']) else None)
+
+    def raw_job(self, job_id):
+        with self.database() as db:
+            row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+            return dict(row) if row is not None else None
 
     def by_request(self, request_id, kind=None, asset_id=None, payload=None, workspace=None):
         if not request_id:
@@ -184,6 +221,7 @@ class JobQueue:
                                (request_id, row['id'], kind, asset_id, encode(payload), workspace))
             db.execute('COMMIT')
         self.wake.set()
+        self.remote_wake.set()
         return self.public(row)
 
     def cancel(self, job_id, workspace=None):
@@ -209,6 +247,137 @@ class JobQueue:
             row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
             db.execute('COMMIT')
         return self.public(row, with_result=False)
+
+    # --- Remote compute worker coordination ---
+
+    def heartbeat(self, worker_id, name, cpu_count, ram_mib, platform, implementation, kinds,
+                  busy_jobs=0, max_jobs=1, now=None):
+        now = time.time() if now is None else now
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('''
+                INSERT INTO compute_nodes(worker_id,name,cpu_count,ram_mib,platform,implementation,kinds,busy_jobs,max_jobs,last_seen_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(worker_id) DO UPDATE SET
+                    name=excluded.name, cpu_count=excluded.cpu_count, ram_mib=excluded.ram_mib,
+                    platform=excluded.platform, implementation=excluded.implementation, kinds=excluded.kinds,
+                    busy_jobs=excluded.busy_jobs, max_jobs=excluded.max_jobs, last_seen_at=excluded.last_seen_at
+            ''', (str(worker_id)[:64], str(name)[:80], max(1, int(cpu_count)), max(1, int(ram_mib)),
+                  str(platform)[:64], str(implementation)[:80], encode(list(kinds)),
+                  max(0, int(busy_jobs)), max(1, int(max_jobs)), now))
+            db.execute('DELETE FROM compute_nodes WHERE last_seen_at < ?', (now-86400,))
+            db.execute('COMMIT')
+
+    def online_nodes(self, max_age_sec=REMOTE_NODE_TTL_SEC, now=None):
+        now = time.time() if now is None else now
+        with self.database() as db:
+            rows = db.execute('SELECT * FROM compute_nodes WHERE last_seen_at >= ? ORDER BY cpu_count DESC, name',
+                              (now-max_age_sec,)).fetchall()
+            return [{
+                'workerId': r['worker_id'], 'name': r['name'], 'cpuCount': r['cpu_count'],
+                'ramMiB': r['ram_mib'], 'platform': r['platform'],
+                'implementation': r['implementation'], 'kinds': json.loads(r['kinds']),
+                'busyJobs': r['busy_jobs'], 'maxJobs': r['max_jobs'],
+                'lastSeenSecAgo': round(max(0., now-r['last_seen_at']), 1),
+            } for r in rows]
+
+    def reap_expired_leases(self, now=None):
+        now = time.time() if now is None else now
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            expired = db.execute(
+                "SELECT id, cancel_requested FROM jobs WHERE state='running' AND worker_id IS NOT NULL AND lease_expires_at < ?",
+                (now,)).fetchall()
+            for row in expired:
+                if row['cancel_requested']:
+                    db.execute(
+                        "UPDATE jobs SET state='failed',message='已取消',error=?,finished_at=?,worker_id=NULL,lease_expires_at=NULL,lease_token=NULL WHERE id=?",
+                        (CANCELLED, now, row['id']))
+                else:
+                    db.execute(
+                        """UPDATE jobs SET state='queued', recovered=1, progress=0,
+                           worker_id=NULL, worker_name=NULL, lease_expires_at=NULL, lease_token=NULL,
+                           message='远端算力节点离线，已自动转回队列' WHERE id=?""",
+                        (row['id'],))
+            db.execute('COMMIT')
+        if expired:
+            self.wake.set()
+            self.remote_wake.set()
+        return len(expired)
+
+    def claim_remote(self, worker_id, worker_name, implementation, kinds, lease_sec=REMOTE_LEASE_SEC, now=None):
+        now = time.time() if now is None else now
+        allowed = set(kinds)
+        if not allowed:
+            return None
+        self.reap_expired_leases(now)
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created_at, id LIMIT 20").fetchall()
+            chosen = None
+            for row in rows:
+                if row['kind'] not in allowed:
+                    continue
+                inputs = json.loads(row['inputs'])
+                job_impl = inputs.get('implementation')
+                if job_impl and job_impl != implementation:
+                    continue
+                chosen = row
+                break
+            if chosen is not None:
+                token = uuid.uuid4().hex
+                db.execute("""UPDATE jobs SET state='running', attempts=attempts+1,
+                              started_at=?, progress=0, worker_id=?, worker_name=?,
+                              lease_expires_at=?, lease_token=?, message=? WHERE id=?""",
+                           (now, worker_id, worker_name, now+lease_sec, token,
+                            f'已分配至算力节点 {worker_name}', chosen['id']))
+                chosen = db.execute('SELECT * FROM jobs WHERE id=?', (chosen['id'],)).fetchone()
+            db.execute('COMMIT')
+            return dict(chosen) if chosen is not None else None
+
+    def remote_progress(self, job_id, worker_id, lease_token, percent, message, lease_sec=REMOTE_LEASE_SEC, now=None):
+        now = time.time() if now is None else now
+        if not lease_token:
+            return None
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT state, worker_id, lease_token, cancel_requested FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if row is None or row['state'] != 'running' or row['worker_id'] != worker_id or row['lease_token'] != lease_token:
+                db.execute('ROLLBACK')
+                return None
+            db.execute("""UPDATE jobs SET lease_expires_at=?,
+                          progress=CASE WHEN cancel_requested=0 THEN ? ELSE progress END,
+                          message=CASE WHEN cancel_requested=0 THEN ? ELSE message END
+                          WHERE id=?""",
+                       (now+lease_sec, max(0., min(100., float(percent))), str(message)[:200], job_id))
+            cancelled = bool(row['cancel_requested'])
+            db.execute('COMMIT')
+            return {'ok': True, 'cancelRequested': cancelled}
+
+    def remote_finish(self, job_id, worker_id, lease_token, *, result=None, error=None, message=None, cancelled=False, now=None):
+        now = time.time() if now is None else now
+        if not lease_token:
+            return False
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT state, worker_id, lease_token FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if row is None or row['state'] != 'running' or row['worker_id'] != worker_id or row['lease_token'] != lease_token:
+                db.execute('ROLLBACK')
+                return False
+            if cancelled:
+                db.execute("""UPDATE jobs SET state='failed', message='已取消', error=?,
+                              finished_at=?, lease_expires_at=NULL, lease_token=NULL WHERE id=?""",
+                           (CANCELLED, now, job_id))
+            elif error is not None:
+                db.execute("""UPDATE jobs SET state='failed', message=?, error=?,
+                              finished_at=?, lease_expires_at=NULL, lease_token=NULL WHERE id=?""",
+                           (str(message or error)[:500], str(error)[:120], now, job_id))
+            else:
+                db.execute("""UPDATE jobs SET state='succeeded', progress=100, result=?,
+                              message='处理完成', finished_at=?, lease_expires_at=NULL, lease_token=NULL WHERE id=?""",
+                           (encode(result), now, job_id))
+            db.execute('COMMIT')
+            return True
 
     def compact(self, keep_per_asset=20, keep_sec=30*86400, now=None):
         """Drop old result bodies; metadata stays visible in the history.
@@ -252,23 +421,45 @@ class JobQueue:
     def close(self):
         self.stop.set()
         self.wake.set()
+        self.remote_wake.set()
         if self.thread is not None:
             self.thread.join()
 
     def recover(self):
         # Called only while holding the exclusive live worker descriptor.
+        # Only recover locally owned running jobs; remote compute jobs are
+        # tracked by renewable leases and recovered via reap_expired_leases().
         with self.database() as db:
             db.execute("""UPDATE jobs SET state='queued', recovered=1, progress=0,
+                          worker_id=NULL, worker_name=NULL, lease_expires_at=NULL, lease_token=NULL,
                           message='服务恢复，正在核对原任务的提交结果'
-                          WHERE state='running'""")
+                          WHERE state='running' AND worker_id IS NULL""")
+        self.reap_expired_leases()
 
-    def claim(self):
+    def claim(self, now=None):
+        now = time.time() if now is None else now
+        self.reap_expired_leases(now)
+        grace = _remote_grace_sec()
         with self.database() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created_at,id LIMIT 1").fetchone()
             if row:
+                # Give online, compatible remote compute nodes with free slots a
+                # brief grace window to claim heavy work before the local VM takes it.
+                if grace > 0 and now-row['created_at'] < grace:
+                    inputs = json.loads(row['inputs'])
+                    job_impl = inputs.get('implementation')
+                    nodes = db.execute('SELECT implementation, kinds, busy_jobs, max_jobs FROM compute_nodes WHERE last_seen_at >= ?',
+                                       (now-REMOTE_NODE_TTL_SEC,)).fetchall()
+                    for node in nodes:
+                        if (row['kind'] in json.loads(node['kinds'])
+                                and node['busy_jobs'] < node['max_jobs']
+                                and (not job_impl or node['implementation'] == job_impl)):
+                            db.execute('ROLLBACK')
+                            return None
                 db.execute("""UPDATE jobs SET state='running', attempts=attempts+1,
-                              started_at=?, progress=0 WHERE id=?""", (time.time(), row['id']))
+                              started_at=?, progress=0, worker_id=NULL, worker_name=NULL,
+                              lease_expires_at=NULL, lease_token=NULL WHERE id=?""", (now, row['id']))
                 row = db.execute('SELECT * FROM jobs WHERE id=?', (row['id'],)).fetchone()
             db.execute('COMMIT')
             return row

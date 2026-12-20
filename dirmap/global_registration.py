@@ -16,9 +16,11 @@ Priors are generic: a map is normally drawn north up and a control circle
 is 5-6 mm at print scales from 1:3000 to 1:15000, which bounds the ground
 size of a circle. Neither is required.
 """
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
 import math
+import os
 import threading
 from collections import OrderedDict
 
@@ -287,12 +289,14 @@ def _correlate(layers, footprint, rasters, origin, cell, poses, peaks=2):
     signed = lambda size: np.where(np.arange(size) > size/2, np.arange(size)-size, np.arange(size))
     shift_rows, shift_cols = signed(shape[0]), signed(shape[1])
     flip = np.diag([1., -1.])
-    found = []
-    for scale, angle in poses:
+    overlap = lambda shifts, size, limit: (np.clip(shifts+size, 0, limit)-np.clip(shifts, 0, limit))/size
+
+    def score_pose(pose):
+        scale, angle = pose
         linear = scale/cell*_rotation(math.radians(angle))
         drawn, support, offset, canvas = _draw(layers, footprint, linear, cell, channels)
         if not drawn:
-            continue
+            return []
         count = float(support.sum())
         window = np.conj(fft.rfft2(support, shape))
         total = np.zeros(shape, np.float32)
@@ -309,13 +313,32 @@ def _correlate(layers, footprint, rasters, origin, cell, poses, peaks=2):
         total /= sum(weight for _, weight in drawn.values())
         # The teacher frames the place around the sheet: at least half of
         # the sheet's bounding box must lie within the place.
-        overlap = lambda shifts, size, limit: (np.clip(shifts+size, 0, limit)-np.clip(shifts, 0, limit))/size
         inside = np.outer(overlap(shift_rows, canvas[0], reference_shape[0]), overlap(shift_cols, canvas[1], reference_shape[1]))
         total[inside < .5] = -np.inf
+        hits = []
         for value, row, col in _peaks(total, peaks, 6):
             shift = np.array([shift_cols[col], shift_rows[row]], float)
             matrix = np.column_stack((cell*flip @ linear, origin+cell*flip @ (shift-offset)))
-            found.append((value, scale, angle, matrix))
+            hits.append((value, scale, angle, matrix))
+        return hits
+
+    raw_workers = os.environ.get('DIRMAP_FFT_WORKERS')
+    try:
+        workers = int(raw_workers) if raw_workers else min(6, max(1, (os.cpu_count() or 2)//2))
+    except ValueError:
+        workers = min(6, max(1, (os.cpu_count() or 2)//2))
+    # Cap concurrency when the padded FFT canvas is large to stay memory-safe.
+    canvas_bytes = shape[0]*shape[1]*8
+    if canvas_bytes > 32 << 20:
+        workers = min(workers, 2)
+    found = []
+    if workers > 1 and len(poses) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(poses))) as pool:
+            for hits in pool.map(score_pose, poses):
+                found.extend(hits)
+    else:
+        for pose in poses:
+            found.extend(score_pose(pose))
     return found
 
 
@@ -1242,16 +1265,16 @@ def detailed_choose(attempts, layers, footprint, reference, *, preferred=(), sea
     return reg, quality
 
 
-def register(image, cartography, result, reference, *, angles=NORTH_UP_DEG, attempts=4, established=(), prepared_hints=None):
+def register(image, cartography, result, reference, *, angles=NORTH_UP_DEG, attempts=4, established=(), prepared_hints=None, allow_turned=True):
     """Search and validate poses, expanding image evidence only on refusal."""
     if not reference:
         raise NoEvidence('场地没有可比对的地理参照')
     with memoised(reference):
         return _register(image, cartography, result, reference, angles=angles, attempts=attempts, established=established,
-                         prepared_hints=prepared_hints)
+                         prepared_hints=prepared_hints, allow_turned=allow_turned)
 
 
-def _register(image, cartography, result, reference, *, angles, attempts, established, prepared_hints):
+def _register(image, cartography, result, reference, *, angles, attempts, established, prepared_hints, allow_turned=True):
     from .registration_hints import prepare_scale_hints, printed_words, scale_bar, without_text
     if prepared_hints is None:
         cartography, result, prepared_hints = prepare_scale_hints(cartography, result)
@@ -1261,7 +1284,8 @@ def _register(image, cartography, result, reference, *, angles, attempts, establ
     hypotheses = [('paving', cartography, result, layers, footprint, extraction)]
     candidates, fitted, failures, attempted, unconfirmed = [], [], [], 0, []
     expanded, searched = False, False
-    for angle_set in ((angles, TURNED_DEG) if angles is NORTH_UP_DEG else (angles,)):
+    angle_sets = (angles, TURNED_DEG) if (angles is NORTH_UP_DEG and allow_turned) else (angles,)
+    for angle_set in angle_sets:
         for style, carto, observed, layers, footprint, extraction in hypotheses:
             # Compare all earlier poses again under this same evidence.
             # A new palette must not erase a plausible competing position.
