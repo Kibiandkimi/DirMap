@@ -78,21 +78,24 @@ class _Memo:
         self.size = 0
         self.values = {}
         self.table = None
+        self.lock = threading.Lock()
 
     def get(self, key):
-        if key in self.arrays:
-            self.arrays.move_to_end(key)
-            return self.arrays[key][0]
-        return None
+        with self.lock:
+            if key in self.arrays:
+                self.arrays.move_to_end(key)
+                return self.arrays[key][0]
+            return None
 
     def put(self, key, value, size):
         if size > self.BUDGET//2:
             return
-        self.arrays[key] = (value, size)
-        self.size += size
-        while self.size > self.BUDGET:
-            _, (_, dropped) = self.arrays.popitem(last=False)
-            self.size -= dropped
+        with self.lock:
+            self.arrays[key] = (value, size)
+            self.size += size
+            while self.size > self.BUDGET:
+                _, (_, dropped) = self.arrays.popitem(last=False)
+                self.size -= dropped
 
 
 _LOCAL = threading.local()
@@ -322,15 +325,18 @@ def _correlate(layers, footprint, rasters, origin, cell, poses, peaks=2):
             hits.append((value, scale, angle, matrix))
         return hits
 
-    raw_workers = os.environ.get('DIRMAP_FFT_WORKERS')
+    raw_workers = os.environ.get('DIRMAP_FFT_WORKERS') or os.environ.get('DIRMAP_THREADS')
+    cpus = os.cpu_count() or 2
+    default_workers = 1 if cpus <= 2 else min(12, cpus)
     try:
-        workers = int(raw_workers) if raw_workers else min(6, max(1, (os.cpu_count() or 2)//2))
+        workers = int(raw_workers) if raw_workers else default_workers
     except ValueError:
-        workers = min(6, max(1, (os.cpu_count() or 2)//2))
+        workers = default_workers
+    workers = max(1, min(12, workers))
     # Cap concurrency when the padded FFT canvas is large to stay memory-safe.
     canvas_bytes = shape[0]*shape[1]*8
     if canvas_bytes > 32 << 20:
-        workers = min(workers, 2)
+        workers = min(workers, 4 if cpus > 4 else 2)
     found = []
     if workers > 1 and len(poses) > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(poses))) as pool:
@@ -694,51 +700,69 @@ def refine(image, cartography, result, reference, seeds, extraction, layers, foo
                 street_paths = street_paving(cartography, footprint)
             except NoEvidence:
                 pass
-    for seed in seeds:
+    parent_memo = _memo(reference)
+
+    def refine_seed(seed):
+        prev_memo = getattr(_LOCAL, 'memo', None)
+        _LOCAL.memo = parent_memo
+        seed_attempts, seed_failures = [], []
         try:
-            attempts.append(layer_correlation_register(layers, footprint, reference, seed))
-        except BlockFitError as exc:
-            failures.append(str(exc))
-            # Coarse pixels can merge nearby paths and displace their
-            # blocks. Where several measurements already exist, retry at
-            # finer resolution now, before unrelated poses crowd out this
-            # seed. The same held-out/spread limits still apply.
-            if exc.observed_blocks >= 3:
-                for blocks, fine_cells in FINE_BLOCK_PASSES:
-                    try:
-                        reg, quality = layer_correlation_register(layers, footprint, reference, seed,
-                                                                  blocks=blocks, fine_cells=fine_cells)
-                        attempts.append((reg, {**quality, 'fineBlockRefinement': True}))
-                        break
-                    except ValueError as finer:
-                        failures.append(str(finer))
-        except ValueError as exc:
-            failures.append(str(exc))
-        if extraction is not None:
             try:
-                attempts.append(road_fit(cartography, reference, image, seed, extraction))
+                seed_attempts.append(layer_correlation_register(layers, footprint, reference, seed))
+            except BlockFitError as exc:
+                seed_failures.append(str(exc))
+                if exc.observed_blocks >= 3:
+                    for blocks, fine_cells in FINE_BLOCK_PASSES:
+                        try:
+                            reg, quality = layer_correlation_register(layers, footprint, reference, seed,
+                                                                      blocks=blocks, fine_cells=fine_cells)
+                            seed_attempts.append((reg, {**quality, 'fineBlockRefinement': True}))
+                            break
+                        except ValueError as finer:
+                            seed_failures.append(str(finer))
             except ValueError as exc:
-                failures.append(str(exc))
-        if street_paths is not None:
+                seed_failures.append(str(exc))
+            if extraction is not None:
+                try:
+                    seed_attempts.append(road_fit(cartography, reference, image, seed, extraction))
+                except ValueError as exc:
+                    seed_failures.append(str(exc))
+            if street_paths is not None:
+                try:
+                    seed_attempts.append(road_fit(cartography, reference, image, seed, street_paths, streets_only=True))
+                except ValueError as exc:
+                    seed_failures.append(str(exc))
             try:
-                attempts.append(road_fit(cartography, reference, image, seed, street_paths, streets_only=True))
+                reg, quality = auto_register(result['features'], reference, result['width'], result['height'], initial=seed)
             except ValueError as exc:
-                failures.append(str(exc))
-        try:
-            reg, quality = auto_register(result['features'], reference, result['width'], result['height'], initial=seed)
-        except ValueError as exc:
-            failures.append(str(exc))
-            continue
-        # A searched pose has no seed object vouching for it; its object
-        # fit must stand on held-out objects. A small sheet may hold out
-        # only one or two: such a fit competes, but `choose` lets it win only
-        # by a wide support margin.
-        if quality['medianErrorM'] <= 8 and quality['p95ErrorM'] <= 18:
-            if quality['validationObjectCount'] < 3:
-                quality = {**quality, 'thinValidation': True}
-            attempts.append((reg, quality))
-        else:
-            failures.append(f'候选位置的留出地物误差过大（P95 {quality["p95ErrorM"]} m）')
+                seed_failures.append(str(exc))
+            else:
+                if quality['medianErrorM'] <= 8 and quality['p95ErrorM'] <= 18:
+                    if quality['validationObjectCount'] < 3:
+                        quality = {**quality, 'thinValidation': True}
+                    seed_attempts.append((reg, quality))
+                else:
+                    seed_failures.append(f'候选位置的留出地物误差过大（P95 {quality["p95ErrorM"]} m）')
+            return seed_attempts, seed_failures
+        finally:
+            _LOCAL.memo = prev_memo
+
+    cpus = os.cpu_count() or 2
+    raw_t = os.environ.get('DIRMAP_THREADS')
+    try:
+        seed_workers = int(raw_t) if raw_t else (1 if cpus <= 2 else min(4, cpus))
+    except ValueError:
+        seed_workers = 1 if cpus <= 2 else min(4, cpus)
+    if seed_workers > 1 and len(seeds) > 1:
+        with ThreadPoolExecutor(max_workers=min(seed_workers, len(seeds))) as pool:
+            for sa, sf in pool.map(refine_seed, seeds):
+                attempts.extend(sa)
+                failures.extend(sf)
+    else:
+        for seed in seeds:
+            sa, sf = refine_seed(seed)
+            attempts.extend(sa)
+            failures.extend(sf)
     return attempts, failures
 
 

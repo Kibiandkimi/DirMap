@@ -3,10 +3,23 @@
 The recovered colours are an interpretation, never a modification of the
 source scan. A course connection supplies no edge to the navigation graph.
 """
+from concurrent.futures import ThreadPoolExecutor
 import itertools
+import os
 
 import cv2
 import numpy as np
+
+
+def _angle_workers():
+    cpus = os.cpu_count() or 2
+    if cpus <= 2:
+        return 1
+    raw = os.environ.get('DIRMAP_THREADS')
+    try:
+        return max(1, min(8, int(raw) if raw else min(6, cpus)))
+    except ValueError:
+        return min(6, cpus)
 
 
 def annotation_mask(purple, controls, text_ink=None):
@@ -74,8 +87,9 @@ def continue_barriers(black, unknown, maximum_gap):
     if not len(xx):
         return repaired
     height, width = black.shape
-    recovered = np.zeros(len(xx), bool)
-    for angle in np.arange(0, np.pi, np.pi/12):
+    angles = list(np.arange(0, np.pi, np.pi/12))
+
+    def check_angle(angle):
         direction = _line_kernel(7, angle)
         supported = cv2.morphologyEx(grown, cv2.MORPH_OPEN, direction)
         supported &= visible
@@ -84,7 +98,7 @@ def continue_barriers(black, unknown, maximum_gap):
         offsets = list(dict.fromkeys(tuple(offset) for offset in offsets if np.any(offset)))
         sides, distances = [], []
         for sign in (1, -1):
-            active = ~recovered
+            active = np.ones(len(xx), bool)
             found = np.zeros(len(xx), bool)
             travelled = np.full(len(xx), np.inf)
             for dx, dy in offsets:
@@ -102,7 +116,17 @@ def continue_barriers(black, unknown, maximum_gap):
                 active[indices[~observed]] = True
             sides.append(found)
             distances.append(travelled)
-        recovered |= sides[0] & sides[1] & (distances[0]+distances[1] <= maximum_gap+2)
+        return sides[0] & sides[1] & (distances[0]+distances[1] <= maximum_gap+2)
+
+    recovered = np.zeros(len(xx), bool)
+    workers = _angle_workers()
+    if workers > 1 and len(xx) > 2000:
+        with ThreadPoolExecutor(max_workers=min(workers, len(angles))) as pool:
+            for hit in pool.map(check_angle, angles):
+                recovered |= hit
+    else:
+        for angle in angles:
+            recovered |= check_angle(angle)
     repaired[yy[recovered], xx[recovered]] = 255
     return repaired
 

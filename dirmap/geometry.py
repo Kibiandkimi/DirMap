@@ -75,7 +75,7 @@ def fit_affine(source, target, threshold=15):
     matrix, inliers = cv2.estimateAffine2D(source, target, method=cv2.RANSAC,
                                         ransacReprojThreshold=threshold, maxIters=4000,
                                         confidence=0.999, refineIters=20)
-    if matrix is None or abs(np.linalg.det(matrix[:, :2])) < 1e-10:
+    if matrix is None or inliers is None or abs(np.linalg.det(matrix[:, :2])) < 1e-10:
         raise ValueError("无法得到稳定配准")
     return matrix, inliers.ravel().astype(bool)
 

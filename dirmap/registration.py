@@ -325,7 +325,10 @@ def fit_observed_landmarks(pairs, extra):
         groups[observation['referenceId']].append(observation)
     ordered = sorted(groups, key=lambda key: tuple(np.mean([p['pixel'] for p in groups[key]], axis=0)[::-1]))
     sources = np.array([p['pixel'] for p in observations], np.float32)
-    hull = cv2.convexHull(sources, returnPoints=False).ravel()
+    hull_idx = cv2.convexHull(sources, returnPoints=False) if len(sources) >= 3 else None
+    if hull_idx is None:
+        raise ValueError("稳定地物数量不足，无法建立配准")
+    hull = hull_idx.ravel()
     boundary_ids = {observations[i]['referenceId'] for i in hull}
     interior = [key for key in ordered if key not in boundary_ids]
     validation_ids = set(interior[1::3])
@@ -515,19 +518,29 @@ def register_to_map(image, base_image, base_registration, base_id, base_quality)
     # SIFT can report several orientations at the same pixel. Keep only one
     # before preserving the observed hull, otherwise duplicate mesh vertices
     # make a valid low-resolution transfer fail.
+    if len(source) < 12:
+        raise ValueError("两图有效覆盖区的匹配点不足")
     _, distinct = np.unique(np.round(source, 4), axis=0, return_index=True)
     source, target = source[distinct], target[distinct]
+    if len(source) < 12:
+        raise ValueError("两图有效覆盖区的匹配点不足")
     # Avoid hundreds of virtually coincident SIFT landmarks dominating a fit.
     bins = np.floor(source/50).astype(int)
     _, unique = np.unique(bins, axis=0, return_index=True)
-    boundary = cv2.convexHull(source.astype(np.float32), returnPoints=False).ravel()
+    hull_idx = cv2.convexHull(source.astype(np.float32), returnPoints=False)
+    if hull_idx is None:
+        raise ValueError("两图有效覆盖区的匹配点不足")
+    boundary = hull_idx.ravel()
     unique = np.unique(np.concatenate((unique, boundary)))
     source, target = source[unique], target[unique]
     if len(source) < 12:
         raise ValueError("两图有效覆盖区的匹配点不足")
     indices = np.argsort(source[:, 1])
     source, target = source[indices], target[indices]
-    boundary = set(cv2.convexHull(source.astype(np.float32), returnPoints=False).ravel().tolist())
+    hull_idx = cv2.convexHull(source.astype(np.float32), returnPoints=False)
+    if hull_idx is None:
+        raise ValueError("两图有效覆盖区的匹配点不足")
+    boundary = set(hull_idx.ravel().tolist())
     validation = np.zeros(len(source), dtype=bool)
     validation[[i for i in range(len(source)) if i not in boundary][2::5]] = True
     matrix, keep = fit_affine(source[~validation], target[~validation], threshold=8)

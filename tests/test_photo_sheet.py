@@ -36,6 +36,33 @@ def test_skinny_images_do_not_crash_photo_detection():
     assert photo_sheet.detect_sheet_rotation(skinny) == 0
 
 
+def test_register_to_map_empty_overlap_raises_value_error(monkeypatch):
+    from dirmap import geometry, registration
+    # Simulate 20 valid SIFT matches whose target pixels all fall OUTSIDE base_registration's hull
+    rng = np.random.default_rng(7)
+    src_pts = rng.uniform(100, 400, (24, 2))
+    tgt_pts = rng.uniform(500, 800, (24, 2))
+    kps0 = [cv2.KeyPoint(float(x), float(y), 10) for x, y in src_pts]
+    kps1 = [cv2.KeyPoint(float(x), float(y), 10) for x, y in tgt_pts]
+    desc0 = np.eye(24, 128, dtype=np.float32)
+    desc1 = np.eye(24, 128, dtype=np.float32)
+
+    class FakeSift:
+        calls = 0
+        def detectAndCompute(self, img, mask):
+            self.calls += 1
+            return (kps0, desc0) if self.calls == 1 else (kps1, desc1)
+
+    monkeypatch.setattr(cv2, 'SIFT_create', lambda **kw: FakeSift())
+    blank = np.full((900, 900, 3), 255, dtype=np.uint8)
+    # Base registration hull lies inside [0..50, 0..50], far from tgt_pts [500..800]
+    base_reg = geometry.Registration([[1, 0, 0], [0, -1, 0]],
+                                     [[0, 0], [50, 0], [0, 50]],
+                                     [[0, 0], [50, 0], [0, -50]])
+    with pytest.raises(ValueError, match='匹配点不足'):
+        registration.register_to_map(blank, blank, base_reg, 'base-1', {'p95ErrorM': 1.0})
+
+
 def test_shaded_blue_cast_photo_detected_and_normalized():
     clean = _synthetic_digital_map(640, 480)
     # Simulate camera cool-blue ambient lighting + diagonal shading + slight sensor noise

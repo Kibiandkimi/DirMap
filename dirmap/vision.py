@@ -5,6 +5,8 @@ green and detected purple hatching are hard obstacles; ambiguous markings
 remain visible for review. Source pixels are never overwritten.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 
 import cv2
@@ -753,6 +755,19 @@ def cells_on_the_map(image, photos, controls):
     return mistaken
 
 
+def _stage_workers():
+    """Allow parallel vision stages on multi-core workers, never on 2-core low-RAM VMs."""
+    cpus = os.cpu_count() or 2
+    if cpus <= 2:
+        return 1
+    raw = os.environ.get('DIRMAP_THREADS')
+    try:
+        workers = int(raw) if raw else min(6, cpus)
+    except ValueError:
+        workers = min(6, cpus)
+    return max(1, min(6, workers))
+
+
 def analyze(image, labeler=None, *, photo_mode=None):
     raw_photo = photo_sheet.is_photographed_sheet(image) if photo_mode is None else False
     if raw_photo:
@@ -848,6 +863,7 @@ def analyze(image, labeler=None, *, photo_mode=None):
                 masks = colour_masks(image)
         label_last_photo(photos, controls)
     link_photos(photos, controls)
+    stage_workers = _stage_workers()
     if printed_mode and map_body_mask is not None:
         # Keep crumpled margins, North arrows and control-description tables
         # from generating spurious buildings or contaminating registration.
@@ -857,185 +873,220 @@ def analyze(image, labeler=None, *, photo_mode=None):
         map_image = image.copy()
         map_image[outside_body] = 255
         map_masks = {key: np.where(outside_body, np.uint8(0), val) for key, val in masks.items()}
-        features = registration_features(map_image, controls, map_masks)
-        del map_image, map_masks
     else:
         outside_body = None
-        features = registration_features(image, controls, masks)
-    annotations = annotation_mask(masks['purple'], controls, masks['course_text'])
-    restrictions = purple_restrictions(masks['purple'], controls, annotations)
-    recovered, hidden, continued_barriers = restore(image, masks['purple'], annotations, restrictions, masks['black'], controls)
-    terrain_masks = colour_masks(recovered, printed_course=printed_mode)
-    for kind in ('purple', 'course_ink', 'course_text', 'course_shades'):
-        del terrain_masks[kind]  # course ink was separated above
-    if outside_body is not None:
-        for kind in ('water', 'building', 'dark_green', 'olive', 'black', 'green'):
-            terrain_masks[kind][outside_body] = 0
-            masks[kind][outside_body] = 0
-        restrictions[outside_body] = 0
-        hidden[outside_body] = 0
-        continued_barriers[outside_body] = 0
-    lower_stripes, lower_area, lower_features = lower_level_hatching(recovered, controls)
-    # Only traversal changes. Registration keeps the full building outline,
-    # which is what a reference footprint over a passable lower level shows.
-    if lower_stripes.any():
-        masks['building'][lower_stripes > 0] = 0
-        terrain_masks['building'][lower_stripes > 0] = 0
-    # Preserve observed obstacle pixels, while restoring the hidden portions
-    # of water/roofs/walls rather than turning purple ink into free ground.
-    for kind in ('water', 'building', 'dark_green', 'olive', 'black'):
-        terrain_masks[kind] |= cv2.bitwise_and(masks[kind], cv2.bitwise_not(hidden))
-    terrain_masks['black'] |= continued_barriers
-    boundaries = paved_boundaries(image, masks, controls)
-    boundaries[continued_barriers > 0] = 0
-    continued_barrier_pixels = int(np.count_nonzero(continued_barriers))
-    del continued_barriers
-    for kind in ('dark_green', 'black', 'olive'):
-        terrain_masks[kind][boundaries > 0] = 0
-    # Brown elevation strokes do not cut traversable paths through a private
-    # green fill. Restore the olive underneath narrow brown interruptions;
-    # white/yellow roads and their light edges remain observed free ground.
-    contour_h, contour_s, contour_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
-    brown_stroke = (contour_h >= 4) & (contour_h <= 25) & (contour_s >= 75) & (contour_v >= 75) & (contour_v < 216)
-    radius = float(np.median([c['radiusPx'] for c in controls])) if controls else 15.
-    stroke_width = max(5, min(9, int(round(radius*.15)) | 1))
-    filled_olive = cv2.morphologyEx(terrain_masks['olive'], cv2.MORPH_CLOSE, np.ones((stroke_width, stroke_width), np.uint8))
-    olive_support = cv2.blur((terrain_masks['olive'] > 0).astype(np.float32), (2*stroke_width+1,)*2)
-    terrain_masks['olive'][brown_stroke & (filled_olive > 0) & (olive_support >= .6)] = 255
-    # Conversely, a brown contour or earth bank over passable green blends into
-    # a 1-2 px olive anti-aliasing fringe that is not an out-of-bounds fill.
-    # Strip only fringes away from any solid olive interior and sandwiched
-    # between a thin brown stroke and passable green.
-    olive_core = cv2.erode(terrain_masks['olive'], np.ones((3, 3), np.uint8)) > 0
-    near_real_olive = cv2.dilate(olive_core.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
-    thin_brown = brown_stroke & (recovered[:, :, 2].astype(np.int16) > recovered[:, :, 1].astype(np.int16)+8)
-    thin_brown &= ~(cv2.morphologyEx(thin_brown.astype(np.uint8), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8)) > 0)
-    near_brown = cv2.dilate(thin_brown.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    passable_green = (terrain_masks['green'] > 0) & (terrain_masks['dark_green'] == 0) & (terrain_masks['olive'] == 0)
-    near_green = cv2.dilate(passable_green.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    terrain_masks['olive'][(terrain_masks['olive'] > 0) & ~near_real_olive & near_brown & near_green] = 0
-    # These full-sheet scratch arrays are not needed by later stages.
-    # Releasing them here keeps a large first-time upload from retaining
-    # every earlier HSV channel and float mask through contour extraction.
-    del (contour_h, contour_s, contour_v, brown_stroke, filled_olive, olive_support,
-         olive_core, near_real_olive, thin_brown, near_brown, passable_green, near_green)
-    # Do not fill an entire external contour: it may contain a courtyard,
-    # portico, garden, or an opening through a U-shaped building. Roof fill
-    # and its black outline remain hard; real white openings remain visible.
-    buildings = terrain_masks['building'].copy()
-    # Anti-aliasing beside thin grey roofs leaves pale grey road pixels that
-    # the loose grey threshold also accepts. A real roof is a filled region,
-    # so drop building pixels whose 3x3 neighbourhood is not all grey; white
-    # roads and courtyards then stay walkable instead of becoming false walls.
-    support = cv2.erode(buildings, np.ones((3, 3), np.uint8))
-    buildings = cv2.dilate(support, np.ones((3, 3), np.uint8))
-    del support
-    continued_roofs = continue_roof_boundaries(image, hidden, masks['building'], controls)
-    buildings |= continued_roofs
-    continued_roof_pixels = int(np.count_nonzero(continued_roofs))
-    del continued_roofs
-    buildings[lower_stripes > 0] = 0
-    # A black roof outline blended with yellow paving is dark brown in the
-    # scan, not neutral black. Retain that one-pixel boundary where a solid
-    # roof supports it, without filling bright gates or light-grey porticos.
-    terrain_h, terrain_s, terrain_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
-    roof_edge = ((terrain_v < 165) & (terrain_s < 150)
-                 & (cv2.dilate(buildings, np.ones((3, 3), np.uint8)) > 0) & (lower_stripes == 0))
-    buildings[roof_edge] = 255
-    lower_hatching_pixels = int(np.count_nonzero(lower_stripes))
-    del roof_edge, lower_stripes
-    # JPEG chroma is unstable near black. Requiring low saturation punches
-    # traversable holes in black symbols and walls printed over green.
-    # This only adds terrain obstacles; geographic feature matching above
-    # keeps its separate roof/landmark interpretation.
-    dark_ink = (terrain_v < 70) & (boundaries == 0)
-    recovered_dark_ink = int(np.count_nonzero(dark_ink & (terrain_masks['black'] == 0)))
-    terrain_masks['black'][dark_ink] = 255
-    paved_boundary_pixels = int(np.count_nonzero(boundaries))
-    del terrain_h, terrain_s, terrain_v, dark_ink, boundaries
-    water_regions = water_obstacles(terrain_masks['water'])
-    # Before anything reads these masks: a guide removed from the water must
-    # not leave a passage through the roof or forbidden fill it crossed. The
-    # forbidden fill comes last, so it takes a stroke between two different ones.
-    close_guide_slits(terrain_masks['water'], water_regions,
-                      (buildings, terrain_masks['dark_green'], terrain_masks['olive']))
-    point_symbols, point_count = recover_point_ink(recovered,
-        {**terrain_masks, 'building': buildings, 'water': water_regions}, controls)
-    point_protection = (terrain_masks['olive'] | terrain_masks['dark_green']) & point_symbols
-    terrain_masks['black'] |= point_symbols
-    for kind in ('olive', 'dark_green'):
-        terrain_masks[kind][point_symbols > 0] = 0
-    point_symbol_pixels = int(np.count_nonzero(point_symbols))
-    del point_symbols
-    hard = cv2.bitwise_or(buildings, water_regions)
-    for kind in ('dark_green', 'olive', 'black'):
-        hard = cv2.bitwise_or(hard, terrain_masks[kind])
-    hard = cv2.bitwise_or(hard, restrictions)
-    unknown_ink = cv2.bitwise_and(masks['purple'], cv2.bitwise_not(cv2.bitwise_or(annotations, hidden)))
-    if outside_body is not None:
-        unknown_ink[outside_body] = 0
-    del annotations
-    hard = cv2.bitwise_or(hard, unknown_ink)
-    protected = buildings | water_regions | terrain_masks['dark_green'] | terrain_masks['olive'] | restrictions | unknown_ink | point_protection
-    del point_protection
-    stairs, treads, stair_features = detect_stairs(recovered, controls, protected)
-    del protected
-    hard[treads > 0] = 0
-    stair_tread_pixels = int(np.count_nonzero(treads))
-    del treads
-    # Tiny isolated compression flecks are not walls. A 2x2 black pillar on
-    # the supplied low-resolution map is already a real obstacle, though.
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(hard, 8)
-    keep = np.array([False]+[int(stats[i, cv2.CC_STAT_AREA]) >= 4 for i in range(1, count)])
-    hard = keep[labels].astype(np.uint8)*255
-    del labels, stats, keep, _
-    canopy_edges, canopy_count = canopy_boundaries(recovered, hard, buildings,
-        water_regions | terrain_masks['dark_green'] | terrain_masks['olive'] | restrictions | unknown_ink, controls)
-    hard[canopy_edges > 0] = 0
-    buildings[canopy_edges > 0] = 0
-    terrain_masks['black'][canopy_edges > 0] = 0
-    photo_mask = photograph_mask(image.shape, photos) > 0
-    hard[photo_mask] = 255
-    surface_h, surface_s, surface_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
-    footpath_protected = (solid_roofs(buildings, surface_v) | (water_regions > 0)
-                          | solid_area(terrain_masks['dark_green'], 3) | solid_area(terrain_masks['olive'], 3)
-                          | (restrictions > 0) | (unknown_ink > 0) | photo_mask | (stairs > 0)).astype(np.uint8)*255
-    footpath_dashes, footpath_corridor, footpath_count = detect_footpaths(recovered, footpath_protected, controls)
-    footpath_open = (cv2.dilate(footpath_dashes, np.ones((3, 3), np.uint8)) > 0) & (footpath_protected == 0)
-    hard[footpath_open] = 0
-    buildings[footpath_open] = 0
-    terrain_masks['black'][footpath_open] = 0
-    terrain_masks['dark_green'][footpath_open] = 0
-    terrain_masks['olive'][footpath_open] = 0
-    footpath_corridor[hard > 0] = 0
-    footpath_pixels = int(np.count_nonzero(footpath_corridor))
-    del footpath_protected, footpath_dashes, footpath_open
-    neutral_recovered = neutralise_sheet(recovered)
-    undergrowth = detect_undergrowth(neutral_recovered)
-    undergrowth[photo_mask | (hard > 0)] = 0
-    undergrowth_pixels = int(np.count_nonzero(undergrowth))
-    earth_banks, earth_bank_count = detect_earth_banks(neutral_recovered, controls)
-    earth_banks[photo_mask | (hard > 0)] = 0
-    earth_bank_pixels = int(np.count_nonzero(earth_banks))
-    del neutral_recovered
-    costs = np.ones((height, width), np.float32)
-    costs[terrain_masks['green'] > 0] = 1.5
-    del terrain_masks['green']
-    costs[undergrowth > 0] = 1.5
-    costs[earth_banks > 0] = 2.0
-    costs[stairs > 0] = 1.7
-    costs[footpath_corridor > 0] = 1.0
-    costs[hard > 0] = 0
-    paving = (surface_h <= 30) & (surface_s >= 12) & (surface_s <= 110) & (surface_v >= 205) & (costs > 0)
-    open_ground = (surface_v >= 205) & ((surface_h < 32) | (surface_s < 55)) & (costs > 0)
-    del surface_h, surface_s, surface_v, recovered
-    if outside_body is not None:
-        contour_source = image.copy()
-        contour_source[outside_body] = 255
-        contours = extract_contours(contour_source, controls)
-        del contour_source
-    else:
-        contours = extract_contours(image, controls)
+        map_image = None
+        map_masks = None
+
+    def _run_features():
+        if map_image is not None:
+            return registration_features(map_image, controls, map_masks)
+        return registration_features(image, controls, masks)
+
+    def _run_contours():
+        return extract_contours(map_image if map_image is not None else image, controls)
+
+    pool = ThreadPoolExecutor(max_workers=stage_workers) if stage_workers > 1 else None
+    try:
+        features_future = pool.submit(_run_features) if pool is not None else None
+        contours_future = pool.submit(_run_contours) if pool is not None else None
+
+        annotations = annotation_mask(masks['purple'], controls, masks['course_text'])
+        restrictions = purple_restrictions(masks['purple'], controls, annotations)
+        recovered, hidden, continued_barriers = restore(image, masks['purple'], annotations, restrictions, masks['black'], controls)
+        terrain_masks = colour_masks(recovered, printed_course=printed_mode)
+        for kind in ('purple', 'course_ink', 'course_text', 'course_shades'):
+            del terrain_masks[kind]  # course ink was separated above
+        if outside_body is not None:
+            for kind in ('water', 'building', 'dark_green', 'olive', 'black', 'green'):
+                terrain_masks[kind][outside_body] = 0
+                masks[kind][outside_body] = 0
+            restrictions[outside_body] = 0
+            hidden[outside_body] = 0
+            continued_barriers[outside_body] = 0
+
+        # Wave 2: independent full-image detectors run concurrently on multi-core workers.
+        def _run_undergrowth_and_banks():
+            neutral_rec = neutralise_sheet(recovered)
+            ug = detect_undergrowth(neutral_rec)
+            eb, eb_cnt = detect_earth_banks(neutral_rec, controls)
+            del neutral_rec
+            return ug, eb, eb_cnt
+
+        if pool is not None:
+            lower_future = pool.submit(lower_level_hatching, recovered, controls)
+            paved_future = pool.submit(paved_boundaries, image, masks, controls)
+            ug_eb_future = pool.submit(_run_undergrowth_and_banks)
+            lower_stripes, lower_area, lower_features = lower_future.result()
+            boundaries = paved_future.result()
+        else:
+            lower_stripes, lower_area, lower_features = lower_level_hatching(recovered, controls)
+            boundaries = paved_boundaries(image, masks, controls)
+            ug_eb_future = None
+
+        # Collect features before `masks['building']` is modified for lower-level traversal.
+        features = features_future.result() if features_future is not None else _run_features()
+        del map_masks
+
+        # Only traversal changes. Registration keeps the full building outline,
+        # which is what a reference footprint over a passable lower level shows.
+        if lower_stripes.any():
+            masks['building'][lower_stripes > 0] = 0
+            terrain_masks['building'][lower_stripes > 0] = 0
+        # Preserve observed obstacle pixels, while restoring the hidden portions
+        # of water/roofs/walls rather than turning purple ink into free ground.
+        for kind in ('water', 'building', 'dark_green', 'olive', 'black'):
+            terrain_masks[kind] |= cv2.bitwise_and(masks[kind], cv2.bitwise_not(hidden))
+        terrain_masks['black'] |= continued_barriers
+        boundaries[continued_barriers > 0] = 0
+        continued_barrier_pixels = int(np.count_nonzero(continued_barriers))
+        del continued_barriers
+        for kind in ('dark_green', 'black', 'olive'):
+            terrain_masks[kind][boundaries > 0] = 0
+        water_future = pool.submit(water_obstacles, terrain_masks['water']) if pool is not None else None
+        roofs_future = pool.submit(continue_roof_boundaries, image, hidden, masks['building'], controls) if pool is not None else None
+        # Brown elevation strokes do not cut traversable paths through a private
+        # green fill. Restore the olive underneath narrow brown interruptions;
+        # white/yellow roads and their light edges remain observed free ground.
+        contour_h, contour_s, contour_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
+        brown_stroke = (contour_h >= 4) & (contour_h <= 25) & (contour_s >= 75) & (contour_v >= 75) & (contour_v < 216)
+        radius = float(np.median([c['radiusPx'] for c in controls])) if controls else 15.
+        stroke_width = max(5, min(9, int(round(radius*.15)) | 1))
+        filled_olive = cv2.morphologyEx(terrain_masks['olive'], cv2.MORPH_CLOSE, np.ones((stroke_width, stroke_width), np.uint8))
+        olive_support = cv2.blur((terrain_masks['olive'] > 0).astype(np.float32), (2*stroke_width+1,)*2)
+        terrain_masks['olive'][brown_stroke & (filled_olive > 0) & (olive_support >= .6)] = 255
+        # Conversely, a brown contour or earth bank over passable green blends into
+        # a 1-2 px olive anti-aliasing fringe that is not an out-of-bounds fill.
+        # Strip only fringes away from any solid olive interior and sandwiched
+        # between a thin brown stroke and passable green.
+        olive_core = cv2.erode(terrain_masks['olive'], np.ones((3, 3), np.uint8)) > 0
+        near_real_olive = cv2.dilate(olive_core.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        thin_brown = brown_stroke & (recovered[:, :, 2].astype(np.int16) > recovered[:, :, 1].astype(np.int16)+8)
+        thin_brown &= ~(cv2.morphologyEx(thin_brown.astype(np.uint8), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8)) > 0)
+        near_brown = cv2.dilate(thin_brown.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        passable_green = (terrain_masks['green'] > 0) & (terrain_masks['dark_green'] == 0) & (terrain_masks['olive'] == 0)
+        near_green = cv2.dilate(passable_green.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        terrain_masks['olive'][(terrain_masks['olive'] > 0) & ~near_real_olive & near_brown & near_green] = 0
+        # These full-sheet scratch arrays are not needed by later stages.
+        # Releasing them here keeps a large first-time upload from retaining
+        # every earlier HSV channel and float mask through contour extraction.
+        del (contour_h, contour_s, contour_v, brown_stroke, filled_olive, olive_support,
+             olive_core, near_real_olive, thin_brown, near_brown, passable_green, near_green)
+        # Do not fill an entire external contour: it may contain a courtyard,
+        # portico, garden, or an opening through a U-shaped building. Roof fill
+        # and its black outline remain hard; real white openings remain visible.
+        buildings = terrain_masks['building'].copy()
+        # Anti-aliasing beside thin grey roofs leaves pale grey road pixels that
+        # the loose grey threshold also accepts. A real roof is a filled region,
+        # so drop building pixels whose 3x3 neighbourhood is not all grey; white
+        # roads and courtyards then stay walkable instead of becoming false walls.
+        support = cv2.erode(buildings, np.ones((3, 3), np.uint8))
+        buildings = cv2.dilate(support, np.ones((3, 3), np.uint8))
+        del support
+        continued_roofs = roofs_future.result() if roofs_future is not None else continue_roof_boundaries(image, hidden, masks['building'], controls)
+        buildings |= continued_roofs
+        continued_roof_pixels = int(np.count_nonzero(continued_roofs))
+        del continued_roofs
+        buildings[lower_stripes > 0] = 0
+        # A black roof outline blended with yellow paving is dark brown in the
+        # scan, not neutral black. Retain that one-pixel boundary where a solid
+        # roof supports it, without filling bright gates or light-grey porticos.
+        terrain_h, terrain_s, terrain_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
+        roof_edge = ((terrain_v < 165) & (terrain_s < 150)
+                     & (cv2.dilate(buildings, np.ones((3, 3), np.uint8)) > 0) & (lower_stripes == 0))
+        buildings[roof_edge] = 255
+        lower_hatching_pixels = int(np.count_nonzero(lower_stripes))
+        del roof_edge, lower_stripes
+        # JPEG chroma is unstable near black. Requiring low saturation punches
+        # traversable holes in black symbols and walls printed over green.
+        # This only adds terrain obstacles; geographic feature matching above
+        # keeps its separate roof/landmark interpretation.
+        dark_ink = (terrain_v < 70) & (boundaries == 0)
+        recovered_dark_ink = int(np.count_nonzero(dark_ink & (terrain_masks['black'] == 0)))
+        terrain_masks['black'][dark_ink] = 255
+        paved_boundary_pixels = int(np.count_nonzero(boundaries))
+        del terrain_h, terrain_s, terrain_v, dark_ink, boundaries
+        water_regions = water_future.result() if water_future is not None else water_obstacles(terrain_masks['water'])
+        # Before anything reads these masks: a guide removed from the water must
+        # not leave a passage through the roof or forbidden fill it crossed. The
+        # forbidden fill comes last, so it takes a stroke between two different ones.
+        close_guide_slits(terrain_masks['water'], water_regions,
+                          (buildings, terrain_masks['dark_green'], terrain_masks['olive']))
+        point_symbols, point_count = recover_point_ink(recovered,
+            {**terrain_masks, 'building': buildings, 'water': water_regions}, controls)
+        point_protection = (terrain_masks['olive'] | terrain_masks['dark_green']) & point_symbols
+        terrain_masks['black'] |= point_symbols
+        for kind in ('olive', 'dark_green'):
+            terrain_masks[kind][point_symbols > 0] = 0
+        point_symbol_pixels = int(np.count_nonzero(point_symbols))
+        del point_symbols
+        hard = cv2.bitwise_or(buildings, water_regions)
+        for kind in ('dark_green', 'olive', 'black'):
+            hard = cv2.bitwise_or(hard, terrain_masks[kind])
+        hard = cv2.bitwise_or(hard, restrictions)
+        unknown_ink = cv2.bitwise_and(masks['purple'], cv2.bitwise_not(cv2.bitwise_or(annotations, hidden)))
+        if outside_body is not None:
+            unknown_ink[outside_body] = 0
+        del annotations
+        hard = cv2.bitwise_or(hard, unknown_ink)
+        protected = buildings | water_regions | terrain_masks['dark_green'] | terrain_masks['olive'] | restrictions | unknown_ink | point_protection
+        del point_protection
+        stairs, treads, stair_features = detect_stairs(recovered, controls, protected)
+        del protected
+        hard[treads > 0] = 0
+        stair_tread_pixels = int(np.count_nonzero(treads))
+        del treads
+        # Tiny isolated compression flecks are not walls. A 2x2 black pillar on
+        # the supplied low-resolution map is already a real obstacle, though.
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(hard, 8)
+        keep = np.array([False]+[int(stats[i, cv2.CC_STAT_AREA]) >= 4 for i in range(1, count)])
+        hard = keep[labels].astype(np.uint8)*255
+        del labels, stats, keep, _
+        canopy_edges, canopy_count = canopy_boundaries(recovered, hard, buildings,
+            water_regions | terrain_masks['dark_green'] | terrain_masks['olive'] | restrictions | unknown_ink, controls)
+        hard[canopy_edges > 0] = 0
+        buildings[canopy_edges > 0] = 0
+        terrain_masks['black'][canopy_edges > 0] = 0
+        photo_mask = photograph_mask(image.shape, photos) > 0
+        hard[photo_mask] = 255
+        surface_h, surface_s, surface_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
+        footpath_protected = (solid_roofs(buildings, surface_v) | (water_regions > 0)
+                              | solid_area(terrain_masks['dark_green'], 3) | solid_area(terrain_masks['olive'], 3)
+                              | (restrictions > 0) | (unknown_ink > 0) | photo_mask | (stairs > 0)).astype(np.uint8)*255
+        footpath_dashes, footpath_corridor, footpath_count = detect_footpaths(recovered, footpath_protected, controls)
+        footpath_open = (cv2.dilate(footpath_dashes, np.ones((3, 3), np.uint8)) > 0) & (footpath_protected == 0)
+        hard[footpath_open] = 0
+        buildings[footpath_open] = 0
+        terrain_masks['black'][footpath_open] = 0
+        terrain_masks['dark_green'][footpath_open] = 0
+        terrain_masks['olive'][footpath_open] = 0
+        footpath_corridor[hard > 0] = 0
+        footpath_pixels = int(np.count_nonzero(footpath_corridor))
+        del footpath_protected, footpath_dashes, footpath_open
+        if ug_eb_future is not None:
+            undergrowth, earth_banks, earth_bank_count = ug_eb_future.result()
+        else:
+            undergrowth, earth_banks, earth_bank_count = _run_undergrowth_and_banks()
+        undergrowth[photo_mask | (hard > 0)] = 0
+        undergrowth_pixels = int(np.count_nonzero(undergrowth))
+        earth_banks[photo_mask | (hard > 0)] = 0
+        earth_bank_pixels = int(np.count_nonzero(earth_banks))
+        costs = np.ones((height, width), np.float32)
+        costs[terrain_masks['green'] > 0] = 1.5
+        del terrain_masks['green']
+        costs[undergrowth > 0] = 1.5
+        costs[earth_banks > 0] = 2.0
+        costs[stairs > 0] = 1.7
+        costs[footpath_corridor > 0] = 1.0
+        costs[hard > 0] = 0
+        paving = (surface_h <= 30) & (surface_s >= 12) & (surface_s <= 110) & (surface_v >= 205) & (costs > 0)
+        open_ground = (surface_v >= 205) & ((surface_h < 32) | (surface_s < 55)) & (costs > 0)
+        del surface_h, surface_s, surface_v, recovered
+        contours = contours_future.result() if contours_future is not None else _run_contours()
+        del map_image
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     del image
     result = {'width': width, 'height': height, 'controls': controls, 'features': features, 'sheetPhotos': photos,
             'contours': contours,

@@ -278,10 +278,10 @@ class ComputeWorker:
                 env['DIRMAP_DATA_DIR'] = str(data_dir)
                 env['DIRMAP_CACHE_DIR'] = str(self.dirmap_cache)
                 env['PYTHONPATH'] = f'{ROOT}{os.pathsep}{env["PYTHONPATH"]}' if env.get('PYTHONPATH') else str(ROOT)
-                # Divide threads gracefully when running multiple concurrent slots
+                # Scale worker threads cleanly for multi-core desktops/Macs
                 per_slot = max(2, self.cpu_count//self.concurrency)
-                env.setdefault('DIRMAP_THREADS', str(min(8, per_slot)))
-                env.setdefault('DIRMAP_OCR_WORKERS', str(min(6, per_slot)))
+                env.setdefault('DIRMAP_THREADS', str(min(12, max(per_slot, self.cpu_count//max(1, self.concurrency)))))
+                env.setdefault('DIRMAP_OCR_WORKERS', str(min(8, per_slot)))
 
                 state.update(pct=5.0, msg=f'节点 {self.name} 正在计算')
                 proc = subprocess.Popen(

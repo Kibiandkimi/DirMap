@@ -441,13 +441,24 @@ STREET_TYPES = ('residential', 'unclassified', 'tertiary', 'secondary', 'primary
 
 
 def _ways_within(reference, hull, types=None, excluded=()):
+    hull_pts = np.asarray(hull, float).reshape(-1, 2)
+    hx0, hy0 = hull_pts.min(axis=0)-16.
+    hx1, hy1 = hull_pts.max(axis=0)+16.
     roads = []
     for feature in sorted(reference, key=lambda f: f['id']):
         highway = feature.get('tags', {}).get('highway')
         if feature['kind'] != 'road' or (types is not None and highway not in types) or highway in excluded:
             continue
-        points = sample_line(feature['points'])
-        inside = np.array([cv2.pointPolygonTest(hull, tuple(p), True) >= -15 for p in points])
+        raw = np.asarray(feature['points'], float)
+        if not len(raw) or raw[:, 0].max() < hx0 or raw[:, 0].min() > hx1 or raw[:, 1].max() < hy0 or raw[:, 1].min() > hy1:
+            continue
+        points = sample_line(raw)
+        in_box = (points[:, 0] >= hx0) & (points[:, 0] <= hx1) & (points[:, 1] >= hy0) & (points[:, 1] <= hy1)
+        if in_box.sum() < 4:
+            continue
+        inside = np.zeros(len(points), dtype=bool)
+        for idx in np.flatnonzero(in_box):
+            inside[idx] = cv2.pointPolygonTest(hull, (float(points[idx, 0]), float(points[idx, 1])), True) >= -15
         if inside.sum() >= 4:
             roads.append((feature['id'], points[inside]))
     return roads
