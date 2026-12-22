@@ -344,7 +344,7 @@ def refresh_terrain(asset_id, expected_version=None, progress=lambda p, m: None,
     return state
 
 
-def geographic_registration(image, result, reference, places=None, *, fast_fallback=None):
+def geographic_registration(image, result, reference, places=None):
     """Register a recognised sheet to its place's OSM reference, or refuse.
 
     Seeded fits (a lake, a large roof, a park outline) are fast but can lock
@@ -357,10 +357,11 @@ def geographic_registration(image, result, reference, places=None, *, fast_fallb
     teacher to choose from.
     """
     with global_registration.memoised(reference):
-        return _geographic_registration(image, result, reference, places, fast_fallback=fast_fallback)
+        return _geographic_registration(image, result, reference, places)
 
 
-def _geographic_registration(image, result, reference, places, *, fast_fallback=None):
+def _geographic_registration(image, result, reference, places):
+    fast_fallback = result.pop('_fastFallback', None) if isinstance(result, dict) else None
     failures = []
     cartography = cartographic_image(image, result['sheetPhotos'])
     if result.get('cartographicMask') is not None:
@@ -639,11 +640,13 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
             reg, quality = Registration.from_dict(previous['registration']), copy.deepcopy(previous['quality'])
         else:
             try:
-                reg, quality, failures = geographic_registration(
-                    image, result, sites.reference(site['id'], frame), places,
-                    fast_fallback=_has_verified_sift_transfer if sift_future is not None else None)
+                if sift_future is not None:
+                    result['_fastFallback'] = _has_verified_sift_transfer
+                reg, quality, failures = geographic_registration(image, result, sites.reference(site['id'], frame), places)
             except ValueError as exc:
                 failures.append(str(exc))
+            finally:
+                result.pop('_fastFallback', None)
     finally:
         if io_future is not None:
             io_future.result()
