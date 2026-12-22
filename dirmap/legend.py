@@ -7,6 +7,7 @@ touching the map: the map's own graph, its hash and every published course
 stay as they are. Ground the map shows as forbidden cannot be opened here;
 that is a correction of the map and belongs to the passage editor.
 """
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
 import json
@@ -16,6 +17,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from . import native
 from .earth_banks import detect_earth_banks
 from .footpaths import detect_footpaths
 from .graph import segment_pixels
@@ -88,7 +90,7 @@ def _semi_open(hue, saturation, value, free, radius=None):
     if not dots.any():
         return np.zeros((height, width), bool)
     grown = cv2.dilate(dots.astype(np.uint8), np.ones((span, span), np.uint8))
-    groups, group_labels = cv2.connectedComponents(grown, connectivity=8)
+    groups, group_labels, group_stats, _ = cv2.connectedComponentsWithStats(grown, connectivity=8)
     pairs = group_labels[dots].astype(np.int64)*(count+1)+labels[dots]
     pairs.sort()
     unique = pairs[np.r_[True, pairs[1:] != pairs[:-1]]]
@@ -98,11 +100,12 @@ def _semi_open(hue, saturation, value, free, radius=None):
     for group_id in np.flatnonzero(counts >= 4):
         if group_id == 0:
             continue
-        region_yellow = (group_labels == group_id) & sub_y
-        if region_yellow.sum() < 20:
+        gx, gy, gw, gh, _ = group_stats[group_id]
+        region_yellow = (group_labels[gy:gy+gh, gx:gx+gw] == group_id) & sub_y[gy:gy+gh, gx:gx+gw]
+        if int(np.count_nonzero(region_yellow)) < 20:
             continue
         # Guard against orange-brown earth bank edges (H ~ 14, V ~ 208).
-        if float(np.median(sub_h[region_yellow])) >= 17.5 and float(np.median(sub_v[region_yellow])) >= 225.:
+        if float(np.median(sub_h[gy:gy+gh, gx:gx+gw][region_yellow])) >= 17.5 and float(np.median(sub_v[gy:gy+gh, gx:gx+gw][region_yellow])) >= 225.:
             keep_group[group_id] = True
     result = np.zeros((height, width), bool)
     result[y0:y1, x0:x1] = keep_group[group_labels] & closed
@@ -177,12 +180,22 @@ def classify(costs, semantics, image=None, radius=None):
                 scan_bgr = (blue, green_channel, red)
                 scan_hsv = (hue, saturation, value)
             del solid_blocked
+            tasks = {}
             if undergrowth is None:
-                undergrowth = detect_undergrowth(scan, bgr=scan_bgr) > 0
+                tasks['undergrowth'] = lambda: detect_undergrowth(scan, bgr=scan_bgr) > 0
             if earth_bank is None:
-                earth_bank = detect_earth_banks(scan, radius=radius, hsv=scan_hsv, bgr=scan_bgr)[0] > 0
+                tasks['earth_bank'] = lambda: detect_earth_banks(scan, radius=radius, hsv=scan_hsv, bgr=scan_bgr)[0] > 0
             if footpath is None:
-                footpath = detect_footpaths(scan, radius=radius, hsv=scan_hsv, bgr=scan_bgr)[1] > 0
+                tasks['footpath'] = lambda: detect_footpaths(scan, radius=radius, hsv=scan_hsv, bgr=scan_bgr)[1] > 0
+            if len(tasks) > 1 and native.worker_threads(3) > 1:
+                with ThreadPoolExecutor(max_workers=min(3, len(tasks))) as pool:
+                    futures = {name: pool.submit(fn) for name, fn in tasks.items()}
+                    results_map = {name: fut.result() for name, fut in futures.items()}
+            else:
+                results_map = {name: fn() for name, fn in tasks.items()}
+            undergrowth = results_map.get('undergrowth', undergrowth)
+            earth_bank = results_map.get('earth_bank', earth_bank)
+            footpath = results_map.get('footpath', footpath)
             del scan, scan_bgr, scan_hsv
         del hue, saturation, value
     # The recogniser writes these two costs itself; no mask is kept for green.

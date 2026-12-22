@@ -4,16 +4,56 @@ A park's outline proposes scale/rotation; independently held-out road ways
 test the alignment. No control label, photograph, or place-specific pixel is
 used as a geographic anchor.
 """
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 
 import cv2
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
+from . import native
 from .geometry import Registration, affine_points
 from .reference import polygon_properties
 from .registration import principal_angle
+
+
+def _convex_signed_distance(hull, points):
+    """Vectorized signed distance to a convex polygon (>0 inside, <0 outside)."""
+    verts = np.asarray(hull, dtype=np.float64).reshape(-1, 2)
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if len(verts) < 3 or len(pts) == 0:
+        return np.full(len(pts), -np.inf, dtype=np.float64)
+    nxt = np.roll(verts, -1, axis=0)
+    edges = nxt-verts
+    len2 = edges[:, 0]**2+edges[:, 1]**2
+    keep = len2 > 1e-18
+    verts, nxt, edges, len2 = verts[keep], nxt[keep], edges[keep], len2[keep]
+    if len(verts) < 3:
+        return np.full(len(pts), -np.inf, dtype=np.float64)
+    area2 = float(np.sum(verts[:, 0]*nxt[:, 1]-nxt[:, 0]*verts[:, 1]))
+    sign = 1.0 if area2 >= 0.0 else -1.0
+    n_edges = len(verts)
+    chunk_pts = max(64, 250000//max(1, n_edges))
+    out = np.empty(len(pts), dtype=np.float64)
+    ex = edges[None, :, 0]
+    ey = edges[None, :, 1]
+    vx = verts[None, :, 0]
+    vy = verts[None, :, 1]
+    l2 = len2[None, :]
+    for start in range(0, len(pts), chunk_pts):
+        sub = pts[start:start+chunk_pts]
+        qx = sub[:, 0:1]-vx
+        qy = sub[:, 1:2]-vy
+        cross = sign*(ex*qy-ey*qx)
+        inside = np.all(cross >= -1e-9, axis=1)
+        t = np.clip((qx*ex+qy*ey)/l2, 0.0, 1.0)
+        dx = qx-t*ex
+        dy = qy-t*ey
+        dist = np.sqrt(np.min(dx*dx+dy*dy, axis=1))
+        out[start:start+len(sub)] = np.where(inside, dist, -dist)
+    return out
 
 
 def map_footprint(image):
@@ -136,12 +176,16 @@ def _build_thin_tables():
 
 
 _THIN_TABLES = _build_thin_tables()
+_THIN_TABLES_U8 = tuple(np.ascontiguousarray(table, dtype=np.uint8) for table in _THIN_TABLES)
 _THIN_KERNEL = np.array([[128, 1, 2], [64, 0, 4], [32, 16, 8]], np.uint16)
 
 
 def thin(mask):
     """Zhang-Suen thinning, with the two deletion rules in small lookup tables."""
     result = (mask > 0).astype(np.uint8)
+    native_out = native.thin_zhang_suen(result, _THIN_TABLES_U8[0], _THIN_TABLES_U8[1])
+    if native_out is not None:
+        return native_out
     for _ in range(120):
         changed = False
         for table in _THIN_TABLES:
@@ -358,7 +402,11 @@ def boundary_path_matches(matrix, pixels, tree, observed, roads, trusted_ids=())
     local_pixels = np.rint(pixels-pixels[0]).astype(np.float32)
     local_observed = np.rint(np.asarray(observed)-pixels[0]).astype(np.float32)
     hull = cv2.convexHull(local_observed)
-    outside = np.array([cv2.pointPolygonTest(hull, tuple(p), False) < 0 for p in local_pixels])
+    sdist = _convex_signed_distance(hull, local_pixels)
+    outside = sdist < 0.0
+    border = np.flatnonzero(np.abs(sdist) < 1e-3)
+    for idx in border.tolist():
+        outside[idx] = cv2.pointPolygonTest(hull, (float(local_pixels[idx, 0]), float(local_pixels[idx, 1])), False) < 0
     if not outside.any():
         return []
     candidates = np.arange(len(pixels))
@@ -442,6 +490,7 @@ STREET_TYPES = ('residential', 'unclassified', 'tertiary', 'secondary', 'primary
 
 def _ways_within(reference, hull, types=None, excluded=()):
     hull_pts = np.asarray(hull, float).reshape(-1, 2)
+    is_convex = len(hull_pts) >= 3 and cv2.isContourConvex(hull_pts.astype(np.float32))
     hx0, hy0 = hull_pts.min(axis=0)-16.
     hx1, hy1 = hull_pts.max(axis=0)+16.
     roads = []
@@ -454,12 +503,21 @@ def _ways_within(reference, hull, types=None, excluded=()):
             continue
         points = sample_line(raw)
         in_box = (points[:, 0] >= hx0) & (points[:, 0] <= hx1) & (points[:, 1] >= hy0) & (points[:, 1] <= hy1)
-        if in_box.sum() < 4:
+        if int(in_box.sum()) < 4:
             continue
         inside = np.zeros(len(points), dtype=bool)
-        for idx in np.flatnonzero(in_box):
-            inside[idx] = cv2.pointPolygonTest(hull, (float(points[idx, 0]), float(points[idx, 1])), True) >= -15
-        if inside.sum() >= 4:
+        cand_idx = np.flatnonzero(in_box)
+        if is_convex:
+            sd = _convex_signed_distance(hull_pts, points[cand_idx])
+            flags = sd >= -15.0
+            for j in np.flatnonzero(np.abs(sd+15.0) < 1e-2).tolist():
+                pt = points[cand_idx[j]]
+                flags[j] = cv2.pointPolygonTest(hull, (float(pt[0]), float(pt[1])), True) >= -15
+            inside[cand_idx] = flags
+        else:
+            for idx in cand_idx.tolist():
+                inside[idx] = cv2.pointPolygonTest(hull, (float(points[idx, 0]), float(points[idx, 1])), True) >= -15
+        if int(inside.sum()) >= 4:
             roads.append((feature['id'], points[inside]))
     return roads
 
@@ -471,7 +529,18 @@ def _holdout(roads, hull):
     for an arbitrary split. This partition is fixed before looking at any
     road matching residual or at a control's location.
     """
-    interior = [key for key, points in roads if all(cv2.pointPolygonTest(hull, tuple(p), True) > 25 for p in points)]
+    hull_pts = np.asarray(hull, float).reshape(-1, 2)
+    is_convex = len(hull_pts) >= 3 and cv2.isContourConvex(hull_pts.astype(np.float32))
+    interior = []
+    for key, points in roads:
+        if is_convex:
+            sd = _convex_signed_distance(hull_pts, points)
+            if float(sd.min()) > 25.0+1e-2:
+                interior.append(key)
+            elif float(sd.min()) > 25.0-1e-2 and all(cv2.pointPolygonTest(hull, (float(p[0]), float(p[1])), True) > 25 for p in points):
+                interior.append(key)
+        elif all(cv2.pointPolygonTest(hull, tuple(p), True) > 25 for p in points):
+            interior.append(key)
     holdout = set(interior[1::3])
     return ([(key, points) for key, points in roads if key not in holdout],
             [(key, points) for key, points in roads if key in holdout])
@@ -600,7 +669,8 @@ def road_network_register(image, reference, *, exposure_image=None, seeds=None, 
             continue
         a = principal_angle(footprint*np.array([1, -1]))
         b = principal_angle(hull)
-        for turn in (0, math.pi/2, math.pi, 3*math.pi/2):
+
+        def _fit_turn(turn):
             angle = b-a+turn
             linear = matrix_of([angle, math.log(scale), 0, 0])[:, :2]
             shift = np.array(target_shape['center'])-linear @ source_shape['center']
@@ -614,7 +684,15 @@ def road_network_register(image, reference, *, exposure_image=None, seeds=None, 
             shaped = least_squares(outline_residual, initial, loss='soft_l1', f_scale=8., max_nfev=60,
                                    bounds=(initial-[.35, .3, 150, 150], initial+[.35, .3, 150, 150])).x
             score, matrix = _fit_roads(shaped, pixels, tree, fit)
-            options.append((score, score, matrix, fit, validation, park['id']))
+            return (score, score, matrix, fit, validation, park['id'])
+
+        turns = (0, math.pi/2, math.pi, 3*math.pi/2)
+        if (os.cpu_count() or 2) > 2 and native.worker_threads(4) > 1:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                options.extend(pool.map(_fit_turn, turns))
+        else:
+            for turn in turns:
+                options.append(_fit_turn(turn))
     if not options:
         raise ValueError('场地缺少可核对的公园轮廓与道路网络')
     options.sort(key=lambda candidate: candidate[0])

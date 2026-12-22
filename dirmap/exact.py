@@ -55,10 +55,10 @@ def _run(model, deadline):
     solver.parameters.max_time_in_seconds = remaining
     raw_threads = os.environ.get('DIRMAP_THREADS')
     try:
-        workers = int(raw_threads) if raw_threads else min(8, os.cpu_count() or 2)
+        workers = int(raw_threads) if raw_threads else min(12, os.cpu_count() or 2)
     except ValueError:
-        workers = min(8, os.cpu_count() or 2)
-    solver.parameters.num_search_workers = max(1, min(8, workers))
+        workers = min(12, os.cpu_count() or 2)
+    solver.parameters.num_search_workers = max(1, min(16, workers))
     solver.parameters.random_seed = 7
     # OR-Tools 9.15's presolve may enumerate a huge union of reachable integer
     # sums for millisecond route expressions before checking its wall timer.

@@ -22,12 +22,14 @@ worse, while some held-out kind agrees better. A correction that moves
 the sheet far and improves agreement, but fails these checks, means the
 accepted pose itself is unreliable.
 """
+from concurrent.futures import ThreadPoolExecutor
 import math
 
 import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
+from . import native
 from .geometry import Registration, affine_points
 
 # Sheet linework -> the reference outlines it can show.
@@ -61,19 +63,32 @@ def metres_per_pixel(matrix):
 def _polyline(points, step, closed=False):
     """Samples every `step` along a polyline, with their unit directions."""
     points = np.asarray(points, float).reshape(-1, 2)
+    if len(points) < 2:
+        return np.empty((0, 2)), np.empty((0, 2))
     if closed and len(points) > 2:
         points = np.vstack((points, points[:1]))
-    samples, directions = [], []
-    for a, b in zip(points[:-1], points[1:]):
-        length = float(np.linalg.norm(b-a))
-        if length < 1e-6:
-            continue
-        count = max(1, int(length/step))
-        samples.append(a+(b-a)*(np.arange(count)[:, None]/count))
-        directions.append(np.repeat([(b-a)/length], count, axis=0))
-    if not samples:
+    a = points[:-1]
+    diffs = points[1:]-a
+    lengths = np.hypot(diffs[:, 0], diffs[:, 1])
+    keep = lengths >= 1e-6
+    if not keep.any():
         return np.empty((0, 2)), np.empty((0, 2))
-    return np.vstack(samples), np.vstack(directions)
+    a = a[keep]
+    diffs = diffs[keep]
+    lengths = lengths[keep]
+    counts = np.maximum(1, (lengths/step).astype(np.int64))
+    total = int(counts.sum())
+    seg_idx = np.repeat(np.arange(len(counts)), counts)
+    starts = np.empty(len(counts), dtype=np.int64)
+    starts[0] = 0
+    if len(counts) > 1:
+        np.cumsum(counts[:-1], out=starts[1:])
+    local_i = np.arange(total, dtype=np.float64)-np.repeat(starts, counts)
+    frac = local_i/np.repeat(counts, counts)
+    samples = a[seg_idx]+diffs[seg_idx]*frac[:, None]
+    unit = diffs/lengths[:, None]
+    directions = unit[seg_idx]
+    return samples, directions
 
 
 def _thinned(points, cell, *extra):
@@ -192,16 +207,39 @@ def unrefined(reg, report):
 def _solve(source, target, normal, weight, centre):
     """Similarity minimising weighted across-line distances, with a weak point-to-point term."""
     q, o = source-centre, target-centre
+    qx, qy = q[:, 0], q[:, 1]
+    ox, oy = o[:, 0], o[:, 1]
     nx, ny = normal[:, 0], normal[:, 1]
-    zero, one = np.zeros(len(q)), np.ones(len(q))
-    line = np.column_stack((nx*q[:, 0]+ny*q[:, 1], ny*q[:, 0]-nx*q[:, 1], nx, ny))
-    px = np.column_stack((q[:, 0], -q[:, 1], one, zero))
-    py = np.column_stack((q[:, 1], q[:, 0], zero, one))
-    root = np.sqrt(weight)
-    weak = root*.2
-    design = np.vstack((line*root[:, None], px*weak[:, None], py*weak[:, None]))
-    rhs = np.concatenate((np.sum(normal*o, axis=1)*root, o[:, 0]*weak, o[:, 1]*weak))
-    a, b, x, y = np.linalg.lstsq(design, rhs, rcond=None)[0]
+    # Exact 4x4 normal equations of [line*sqrt(w); px*0.2*sqrt(w); py*0.2*sqrt(w)]
+    # without allocating or running SVD on a (3*N, 4) matrix.
+    l0 = nx*qx+ny*qy
+    l1 = ny*qx-nx*qy
+    l0w = l0*weight
+    l1w = l1*weight
+    nxw = nx*weight
+    nyw = ny*weight
+    r = nx*ox+ny*oy
+    ww = weight*0.04
+    q2w = float(np.dot(ww, qx*qx+qy*qy))
+    qxw = float(np.dot(ww, qx))
+    qyw = float(np.dot(ww, qy))
+    sw = float(ww.sum())
+    ata = np.array([
+        [float(np.dot(l0w, l0))+q2w, float(np.dot(l0w, l1)),     float(np.dot(l0w, nx))+qxw, float(np.dot(l0w, ny))+qyw],
+        [0.,                         float(np.dot(l1w, l1))+q2w, float(np.dot(l1w, nx))-qyw, float(np.dot(l1w, ny))+qxw],
+        [0.,                         0.,                         float(np.dot(nxw, nx))+sw,  float(np.dot(nxw, ny))],
+        [0.,                         0.,                         0.,                         float(np.dot(nyw, ny))+sw],
+    ], dtype=np.float64)
+    ata[1, 0] = ata[0, 1]
+    ata[2, 0] = ata[0, 2]; ata[2, 1] = ata[1, 2]
+    ata[3, 0] = ata[0, 3]; ata[3, 1] = ata[1, 3]; ata[3, 2] = ata[2, 3]
+    atb = np.array([
+        float(np.dot(l0w, r))+float(np.dot(ww, qx*ox+qy*oy)),
+        float(np.dot(l1w, r))+float(np.dot(ww, qx*oy-qy*ox)),
+        float(np.dot(nxw, r))+float(np.dot(ww, ox)),
+        float(np.dot(nyw, r))+float(np.dot(ww, oy)),
+    ], dtype=np.float64)
+    a, b, x, y = np.linalg.lstsq(ata, atb, rcond=None)[0]
     linear = np.array([[a, -b], [b, a]])
     return np.column_stack((linear, np.array([x, y])+centre-linear @ centre))
 
@@ -279,41 +317,58 @@ class _Problem:
         distance, index = tree.query(queries, k=6, distance_upper_bound=limit)
         valid = index < size
         safe = np.where(valid, index, 0)
-        aligned = np.abs(np.einsum('nkj,nj->nk', headings[safe], query_heading)) >= self.cos
+        h = headings[safe]
+        aligned = np.abs(h[:, :, 0]*query_heading[:, 0:1]+h[:, :, 1]*query_heading[:, 1:2]) >= self.cos
         distance = np.where(valid & aligned, distance, np.inf)
         best = np.argmin(distance, axis=1)
         rows = np.arange(len(queries))
         return np.where(np.isfinite(distance[rows, best]), safe[rows, best], -1)
 
-    def correspondences(self, correction, tolerance):
+    def correspondences(self, correction, tolerance, pool=None):
         """Sheet->reference and reference->sheet pairs under `correction`.
 
         Each group is (sheet local points, reference points, reference
         normals, sheet pixels, number of samples that looked for a pair).
         """
         inverse = _inverse(correction)
-        linear = correction[:, :2]/metres_per_pixel(correction)
-        groups = []
-        for pair in self.pairs:
+        mpp = metres_per_pixel(correction)
+        linear = correction[:, :2]/mpp
+        inv_linear_t = np.linalg.inv(linear).T
+        linear_t = linear.T
+        back_tol = tolerance/mpp
+
+        def _forward(pair):
             moved = affine_points(correction, pair['local'])
-            j = self._nearest(pair['referenceTree'], len(pair['reference']), moved, pair['heading'] @ linear.T,
+            j = self._nearest(pair['referenceTree'], len(pair['reference']), moved, pair['heading'] @ linear_t,
                               pair['referenceHeading'], tolerance)
             hit = j >= 0
-            forward = (pair['local'][hit], pair['reference'][j[hit]], pair['referenceNormal'][j[hit]], pair['pixels'][hit])
+            return (pair['local'][hit], pair['reference'][j[hit]], pair['referenceNormal'][j[hit]], pair['pixels'][hit], len(moved))
+
+        def _backward(pair):
             visible = self.inside(affine_points(inverse, pair['reference']))
             reference = pair['reference'][visible]
             j = self._nearest(pair['tree'], len(pair['local']), affine_points(inverse, reference),
-                              pair['referenceHeading'][visible] @ np.linalg.inv(linear).T, pair['heading'],
-                              tolerance/metres_per_pixel(correction))
+                              pair['referenceHeading'][visible] @ inv_linear_t, pair['heading'], back_tol)
             hit = j >= 0
-            backward = (pair['local'][j[hit]], reference[hit], pair['referenceNormal'][visible][hit], pair['pixels'][j[hit]])
-            groups += [(*side, total) for side, total in ((forward, len(moved)), (backward, len(reference))) if len(side[0])]
-        return groups
+            return (pair['local'][j[hit]], reference[hit], pair['referenceNormal'][visible][hit], pair['pixels'][j[hit]], len(reference))
 
-    def matches(self, correction, tolerance):
+        if pool is not None and len(self.pairs) > 0:
+            futs = []
+            for pair in self.pairs:
+                futs.append(pool.submit(_forward, pair))
+                futs.append(pool.submit(_backward, pair))
+            results = [f.result() for f in futs]
+        else:
+            results = []
+            for pair in self.pairs:
+                results.append(_forward(pair))
+                results.append(_backward(pair))
+        return [item for item in results if len(item[0])]
+
+    def matches(self, correction, tolerance, pool=None):
         """Weighted pairs: (source, target, normal, weight, pixels)."""
         rows = []
-        for source, target, normal, pixels, _ in self.correspondences(correction, tolerance):
+        for source, target, normal, pixels, _ in self.correspondences(correction, tolerance, pool=pool):
             across = np.abs(np.sum((affine_points(correction, source)-target)*normal, axis=1))
             # Each kind and direction counts by the square root of its
             # matches: dense ink must not silence a few water edges, and a
@@ -324,22 +379,22 @@ class _Problem:
             return None
         return tuple(np.concatenate(column) for column in zip(*rows))
 
-    def score(self, correction, cap=SCORE_CAP_M):
+    def score(self, correction, cap=SCORE_CAP_M, pool=None):
         """Mean capped across-line distance (m) over all samples, two-way; None without pairs."""
         values, weights = [], []
-        for source, target, normal, _, total in self.correspondences(correction, cap):
+        for source, target, normal, _, total in self.correspondences(correction, cap, pool=pool):
             across = np.minimum(np.abs(np.sum((affine_points(correction, source)-target)*normal, axis=1)), cap)
             values.append((across.sum()+cap*(total-len(across)))/total)
             weights.append(math.sqrt(total))
         return float(np.average(values, weights=weights)) if values else None
 
 
-def _correct(problem, tolerances):
+def _correct(problem, tolerances, pool=None):
     """Similarity correction from the accepted pose, narrowing the pairing tolerance."""
     correction, found = IDENTITY, None
     for tolerance in tolerances:
         for _ in range(12):
-            found = problem.matches(correction, tolerance)
+            found = problem.matches(correction, tolerance, pool=pool)
             if found is None or len(found[0]) < 50:
                 return None, None
             updated = _solve(*found[:4], problem.centre)
@@ -360,7 +415,7 @@ def _sheet_grid(footprint, count=12):
     return np.vstack((footprint, grid[keep]))
 
 
-def _held_out(problem, correction, footprint, points, tolerances):
+def _held_out(problem, correction, footprint, points, tolerances, pool=None):
     """Corrections fitted without one half of the sheet, or without one kind of linework.
 
     `halfAgreementM` is the P95 distance over the sheet between each
@@ -373,22 +428,44 @@ def _held_out(problem, correction, footprint, points, tolerances):
     axis = int(np.argmax(high-low))
     middle = (low[axis]+high[axis])/2
     base = affine_points(correction, points)
-    report = {'halfAgreementM': [], 'layerGainsM': {}}
-    for side in (lambda p: p[:, axis] < middle, lambda p: p[:, axis] >= middle):
+    sides = (lambda p: p[:, axis] < middle, lambda p: p[:, axis] >= middle)
+    kinds = [pair['kind'] for pair in problem.pairs]
+    kind_list = kinds if len(kinds) >= 2 else ()
+
+    def _run_half(side):
         train = problem.restricted(keep_pixel=side)
         partial = _correct(train, tolerances)[0] if train.pairs else None
-        report['halfAgreementM'].append(None if partial is None else round(float(np.percentile(
-            np.linalg.norm(affine_points(partial, points)-base, axis=1), 95)), 2))
-    kinds = [pair['kind'] for pair in problem.pairs]
-    for kind in kinds if len(kinds) >= 2 else ():
+        return None if partial is None else round(float(np.percentile(
+            np.linalg.norm(affine_points(partial, points)-base, axis=1), 95)), 2)
+
+    def _run_kind(kind):
         train = problem.restricted(kinds=[k for k in kinds if k != kind])
         test = problem.restricted(kinds=[kind])
         partial = _correct(train, tolerances)[0] if train.pairs else None
         if partial is None or not test.pairs:
-            continue
-        before, after = test.score(IDENTITY), test.score(partial)
+            return kind, None
+        before = test.score(IDENTITY)
+        after = test.score(partial)
         if before is not None and after is not None:
-            report['layerGainsM'][kind] = round(before-after, 3)
+            return kind, round(before-after, 3)
+        return kind, None
+
+    total_jobs = len(sides)+len(kind_list)
+    if pool is not None and total_jobs > 1:
+        half_futs = [pool.submit(_run_half, side) for side in sides]
+        kind_futs = [pool.submit(_run_kind, kind) for kind in kind_list]
+        half_vals = [f.result() for f in half_futs]
+        kind_vals = [f.result() for f in kind_futs]
+    elif native.worker_threads(12) > 1 and total_jobs > 1:
+        with ThreadPoolExecutor(max_workers=min(native.worker_threads(12), total_jobs)) as local_pool:
+            half_futs = [local_pool.submit(_run_half, side) for side in sides]
+            kind_futs = [local_pool.submit(_run_kind, kind) for kind in kind_list]
+            half_vals = [f.result() for f in half_futs]
+            kind_vals = [f.result() for f in kind_futs]
+    else:
+        half_vals = [_run_half(side) for side in sides]
+        kind_vals = [_run_kind(kind) for kind in kind_list]
+    report = {'halfAgreementM': half_vals, 'layerGainsM': {k: v for k, v in kind_vals if v is not None}}
     return report
 
 
@@ -409,20 +486,30 @@ def _perturbation(name, amount, centre):
     return np.column_stack((linear, centre-linear @ centre))
 
 
-def sensitivity(problem, correction, score=None):
+def sensitivity(problem, correction, score=None, pool=None):
     """Score increase (m) at `correction` under each perturbation, [minus, plus].
 
     Perturbations are applied in the accepted local frame about the sheet
     centre; x is east, y north. None where a perturbed pose has no pairs.
     """
-    score = problem.score(correction) if score is None else score
+    score = problem.score(correction, pool=pool) if score is None else score
+    items = [(name, amount) for name, step in SENSITIVITY_STEPS.items() for amount in (-step, step)]
+
+    def _eval(item):
+        name, amount = item
+        moved = problem.score(_compose(_perturbation(name, amount, problem.centre), correction))
+        return None if moved is None or score is None else round(moved-score, 4)
+
+    if pool is not None:
+        flat = [f.result() for f in [pool.submit(_eval, item) for item in items]]
+    elif native.worker_threads(12) > 1:
+        with ThreadPoolExecutor(max_workers=min(native.worker_threads(12), len(items))) as local_pool:
+            flat = list(local_pool.map(_eval, items))
+    else:
+        flat = [_eval(item) for item in items]
     result = {}
-    for name, step in SENSITIVITY_STEPS.items():
-        values = []
-        for amount in (-step, step):
-            moved = problem.score(_compose(_perturbation(name, amount, problem.centre), correction))
-            values.append(None if moved is None or score is None else round(moved-score, 4))
-        result[name] = values
+    for idx, name in enumerate(SENSITIVITY_STEPS):
+        result[name] = [flat[2*idx], flat[2*idx+1]]
     return result
 
 
@@ -438,26 +525,49 @@ def refine(reg, footprint, sheet, osm, *, tolerances=TOLERANCES_M):
     if not problem.pairs:
         report['reason'] = 'no_linework'
         return None, report
-    correction, found = _correct(problem, tolerances)
-    if correction is None:
-        report['reason'] = 'too_few_matches'
-        return None, report
-    before, after = problem.score(IDENTITY), problem.score(correction)
-    points = reg.forward(_sheet_grid(footprint), strict=False)[0]
-    movement = np.linalg.norm(affine_points(correction, points)-points, axis=1)
-    report.update({
-        'scoreBeforeM': round(before, 3), 'scoreAfterM': round(after, 3),
-        'gainPercent': round(100*(before-after)/before, 2) if before else 0.,
-        'moveP95M': round(float(np.percentile(movement, 95)), 2), 'moveMaxM': round(float(movement.max()), 2),
-        'scalePercent': round(100*(metres_per_pixel(correction)-1), 3),
-        'rotationDeg': round(math.degrees(math.atan2(correction[1, 0], correction[0, 0])), 3),
-        'matches': int(len(found[0])), 'correction': np.round(correction, 8).tolist(),
-        'sensitivityM': sensitivity(problem, correction, after)})
-    refined = corrected(reg, correction)
-    if report['gainPercent'] < ADOPT_GAIN_PERCENT:
-        report['reason'] = 'small_gain'
-        return refined, report
-    report.update(_held_out(problem, correction, footprint, points, tolerances))
+    workers = native.worker_threads(14)
+    pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        correction, found = _correct(problem, tolerances, pool=pool)
+        if correction is None:
+            report['reason'] = 'too_few_matches'
+            return None, report
+        if pool is not None:
+            b_fut = pool.submit(problem.score, IDENTITY)
+            a_fut = pool.submit(problem.score, correction)
+            before, after = b_fut.result(), a_fut.result()
+        else:
+            before, after = problem.score(IDENTITY), problem.score(correction)
+        points = reg.forward(_sheet_grid(footprint), strict=False)[0]
+        movement = np.linalg.norm(affine_points(correction, points)-points, axis=1)
+        gain_pct = round(100*(before-after)/before, 2) if before else 0.
+        report.update({
+            'scoreBeforeM': round(before, 3), 'scoreAfterM': round(after, 3),
+            'gainPercent': gain_pct,
+            'moveP95M': round(float(np.percentile(movement, 95)), 2), 'moveMaxM': round(float(movement.max()), 2),
+            'scalePercent': round(100*(metres_per_pixel(correction)-1), 3),
+            'rotationDeg': round(math.degrees(math.atan2(correction[1, 0], correction[0, 0])), 3),
+            'matches': int(len(found[0])), 'correction': np.round(correction, 8).tolist()})
+        refined = corrected(reg, correction)
+        if gain_pct < ADOPT_GAIN_PERCENT:
+            report['sensitivityM'] = sensitivity(problem, correction, after, pool=pool)
+            report['reason'] = 'small_gain'
+            return refined, report
+        # Run all sensitivity perturbations and held-out refits concurrently on one shared pool.
+        if pool is not None:
+            sens_items = [(name, amount) for name, step in SENSITIVITY_STEPS.items() for amount in (-step, step)]
+            sens_futs = [pool.submit(lambda n=n, a=a: None if (m := problem.score(_compose(_perturbation(n, a, problem.centre), correction))) is None or after is None else round(m-after, 4))
+                         for n, a in sens_items]
+            held = _held_out(problem, correction, footprint, points, tolerances, pool=pool)
+            sens_flat = [f.result() for f in sens_futs]
+            report['sensitivityM'] = {name: [sens_flat[2*i], sens_flat[2*i+1]] for i, name in enumerate(SENSITIVITY_STEPS)}
+            report.update(held)
+        else:
+            report['sensitivityM'] = sensitivity(problem, correction, after)
+            report.update(_held_out(problem, correction, footprint, points, tolerances))
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     layers, halves = report['layerGainsM'], report['halfAgreementM']
     failed = []
     if len(layers) < 2 or min(layers.values()) < -LAYER_LOSS_M or max(layers.values()) < LAYER_CONFIRMATION_M:

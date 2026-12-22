@@ -4,6 +4,7 @@ Pictures have continuous colour texture inside rectangular panels; map fill,
 letters and contour strokes do not. Gutters can be white or course-coloured.
 All boxes are returned in the working-image pixel frame, without changing it.
 """
+from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
 import os
@@ -12,7 +13,7 @@ import shutil
 import tempfile
 import zipfile
 
-from .ocr import number_words
+from .ocr import _ocr_workers, number_words
 
 
 def _course_hue(image, controls, scale=1.):
@@ -33,15 +34,22 @@ def _course_hue(image, controls, scale=1.):
 
 def _texture(image):
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-    scores = []
     step = 24
-    for y in range(0, lab.shape[0]-step+1, step):
-        for x in range(0, lab.shape[1]-step+1, step):
-            q = (lab[y:y+step, x:x+step]//16).astype(np.int32)
-            _, counts = np.unique(q[:, :, 0]*256+q[:, :, 1]*16+q[:, :, 2], return_counts=True)
-            p = counts/(step*step)
-            scores.append(float(-np.sum(p*np.log2(p))))
-    return float(np.median(scores)) if scores else 0.
+    ny, nx = lab.shape[0]//step, lab.shape[1]//step
+    if ny == 0 or nx == 0:
+        return 0.
+    q = (lab[:ny*step, :nx*step] >> 4).astype(np.int32)
+    codes = (q[:, :, 0] << 8) | (q[:, :, 1] << 4) | q[:, :, 2]
+    blocks = codes.reshape(ny, step, nx, step).transpose(0, 2, 1, 3).reshape(ny*nx, step*step)
+    blocks = np.sort(blocks, axis=1)
+    n_pix = float(step*step)
+    scores = np.empty(len(blocks), dtype=np.float64)
+    for i, row in enumerate(blocks):
+        changes = np.flatnonzero(row[1:] != row[:-1])+1
+        counts = np.diff(np.concatenate(([0], changes, [step*step])))
+        p = counts/n_pix
+        scores[i] = -float(np.sum(p*np.log2(p)))
+    return float(np.median(scores))
 
 
 def _adjacent_panels(candidates):
@@ -659,75 +667,86 @@ def label_photos(image, photos, controls=()):
         words = [word for word in words if len(word['label']) >= shortest]
         return [word for word in words if word['label'] in known or word['confidence'] >= 90] if known else words
     pending, examples = [], {}
-    with tempfile.TemporaryDirectory(prefix='dirmap-photo-ocr-') as temporary:
-        output = Path(temporary)/'number.png'
-        for photo in photos:
-            x0, y0, x1, y1 = photo['pixelBox']
-            w, h = x1-x0, y1-y0
-            # Course numbers are commonly overprinted in a lower corner.
-            # Keep a little of the gutter, where other sheets put captions.
-            left, top = max(0, x0), max(0, y0+round(h*.5))
-            right, bottom = min(image.shape[1], x1+2), min(image.shape[0], y1+round(h*.08))
-            if photo.get('numberPixelBox'):
-                nx0, ny0, nx1, ny1 = photo['numberPixelBox']
-                margin = max(3, round((ny1-ny0)*.12))
-                left, top = max(0, nx0-margin), max(0, ny0-margin)
-                right, bottom = min(image.shape[1], nx1+margin), min(image.shape[0], ny1+margin)
-            crop = image[top:bottom, left:right]
-            b, g, r = (v.astype(np.int16) for v in cv2.split(crop))
-            ink = (r-g > 22) & (b-g > 18) & (r > 85) & (b > 75)
-            broad = ink.astype(np.uint8)*255
-            if hue is not None:
-                ink &= np.abs(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[:, :, 0].astype(float)-hue) <= 9
-            ink = ink.astype(np.uint8)*255
-            # Remove only long rules, never a digit's shorter upright stroke.
-            for kernel in (np.ones((1, max(20, round(w*.7))), np.uint8), np.ones((max(20, round(h*.32)), 1), np.uint8)):
-                ink &= cv2.bitwise_not(cv2.morphologyEx(ink, cv2.MORPH_OPEN, kernel))
-            count, components, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
-            keep = np.array([False]+[s[2] >= max(2, h*.025) and h*.07 <= s[3] <= h*.32 and s[4] >= h*.15 for s in stats[1:]])
-            ink = keep[components].astype(np.uint8)*255
-            words = plausible(number_words(ink, executable, output, (left, top), scale=max(1, 180/max(1, ink.shape[1]))))
-            if not words:
-                ys, xs = np.nonzero(ink)
-                if not len(xs):
-                    continue
-                xa, xb, ya, yb = xs.min(), xs.max()+1, ys.min(), ys.max()+1
-                words = plausible(number_words(ink[ya:yb, xa:xb], executable, output, (left+xa, top+ya),
-                                               scale=max(1, 48/(yb-ya)), psm=7))
-            if not words and photo.get('numberPixelBox'):
-                # Hue can shift along a thin, translucent serif over a photo.
-                # Its measured text box permits a wider colour retry without
-                # collecting similarly coloured decoration elsewhere.
-                words = plausible(number_words(broad, executable, output, (left, top), scale=1.5, psm=7))
-            if not any(word['confidence'] >= 85 for word in words) and ink.any():
-                # On a small or heavily compressed copy the digits are some
-                # twenty pixels tall. Cut to a mask they come out ragged and
-                # read as nothing, or as another number at low confidence. The
-                # same pixels as shades of ink, enlarged and smoothed, still
-                # show the strokes a person reads without effort.
-                ys, xs = np.nonzero(ink)
-                xa, xb = max(0, xs.min()-4), xs.max()+5
-                ya, yb = max(0, ys.min()-4), ys.max()+5
-                shades = np.clip((np.minimum(r-g, b-g)[ya:yb, xa:xb]-12)*(255/70), 0, 255).astype(np.uint8)
-                smooth = plausible(number_words(shades, executable, output, (left+xa, top+ya),
-                                                scale=72/max(1, ys.max()+1-ys.min()), psm=7, smooth=1.2))
-                if smooth and words and not {word['label'] for word in smooth} & {word['label'] for word in words}:
-                    # Two uncertain readings that differ: only a sure one stands.
-                    words = [word for word in smooth if word['confidence'] >= 85]
-                elif smooth and not words:
-                    words = smooth
-            words = [p for p in words if x0 <= p['center'][0] <= x1 and y0 <= p['center'][1] <= y1+h*.08]
-            labels = {p['label'] for p in words}
-            if len(labels) == 1:
-                word = max(words, key=lambda p: p['confidence'])
-                photo.update(label=word['label'], labelSource='tesseract', labelConfidence=round(word['confidence']/100, 3))
-                xa, ya, xb, yb = np.rint(np.array(word['box'])-[left, top, left, top]).astype(int)
-                glyphs = _glyphs(ink[max(0, ya):yb, max(0, xa):xb])
-                if len(glyphs) == len(word['label']):
-                    for digit, glyph in zip(word['label'], glyphs):
-                        examples.setdefault(digit, []).append(glyph)
-            else:
-                pending.append((photo, _glyphs(ink)))
+
+    def _read_card(photo):
+        x0, y0, x1, y1 = photo['pixelBox']
+        w, h = x1-x0, y1-y0
+        # Course numbers are commonly overprinted in a lower corner.
+        # Keep a little of the gutter, where other sheets put captions.
+        left, top = max(0, x0), max(0, y0+round(h*.5))
+        right, bottom = min(image.shape[1], x1+2), min(image.shape[0], y1+round(h*.08))
+        if photo.get('numberPixelBox'):
+            nx0, ny0, nx1, ny1 = photo['numberPixelBox']
+            margin = max(3, round((ny1-ny0)*.12))
+            left, top = max(0, nx0-margin), max(0, ny0-margin)
+            right, bottom = min(image.shape[1], nx1+margin), min(image.shape[0], ny1+margin)
+        crop = image[top:bottom, left:right]
+        b, g, r = (v.astype(np.int16) for v in cv2.split(crop))
+        ink = (r-g > 22) & (b-g > 18) & (r > 85) & (b > 75)
+        broad = ink.astype(np.uint8)*255
+        if hue is not None:
+            ink &= np.abs(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[:, :, 0].astype(float)-hue) <= 9
+        ink = ink.astype(np.uint8)*255
+        # Remove only long rules, never a digit's shorter upright stroke.
+        for kernel in (np.ones((1, max(20, round(w*.7))), np.uint8), np.ones((max(20, round(h*.32)), 1), np.uint8)):
+            ink &= cv2.bitwise_not(cv2.morphologyEx(ink, cv2.MORPH_OPEN, kernel))
+        count, components, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
+        keep = np.array([False]+[s[2] >= max(2, h*.025) and h*.07 <= s[3] <= h*.32 and s[4] >= h*.15 for s in stats[1:]])
+        ink = keep[components].astype(np.uint8)*255
+        words = plausible(number_words(ink, executable, None, (left, top), scale=max(1, 180/max(1, ink.shape[1]))))
+        if not words:
+            ys, xs = np.nonzero(ink)
+            if not len(xs):
+                return photo, None, (), None
+            xa, xb, ya, yb = xs.min(), xs.max()+1, ys.min(), ys.max()+1
+            words = plausible(number_words(ink[ya:yb, xa:xb], executable, None, (left+xa, top+ya),
+                                           scale=max(1, 48/(yb-ya)), psm=7))
+        if not words and photo.get('numberPixelBox'):
+            # Hue can shift along a thin, translucent serif over a photo.
+            # Its measured text box permits a wider colour retry without
+            # collecting similarly coloured decoration elsewhere.
+            words = plausible(number_words(broad, executable, None, (left, top), scale=1.5, psm=7))
+        if not any(word['confidence'] >= 85 for word in words) and ink.any():
+            # On a small or heavily compressed copy the digits are some
+            # twenty pixels tall. Cut to a mask they come out ragged and
+            # read as nothing, or as another number at low confidence. The
+            # same pixels as shades of ink, enlarged and smoothed, still
+            # show the strokes a person reads without effort.
+            ys, xs = np.nonzero(ink)
+            xa, xb = max(0, xs.min()-4), xs.max()+5
+            ya, yb = max(0, ys.min()-4), ys.max()+5
+            shades = np.clip((np.minimum(r-g, b-g)[ya:yb, xa:xb]-12)*(255/70), 0, 255).astype(np.uint8)
+            smooth = plausible(number_words(shades, executable, None, (left+xa, top+ya),
+                                            scale=72/max(1, ys.max()+1-ys.min()), psm=7, smooth=1.2))
+            if smooth and words and not {word['label'] for word in smooth} & {word['label'] for word in words}:
+                # Two uncertain readings that differ: only a sure one stands.
+                words = [word for word in smooth if word['confidence'] >= 85]
+            elif smooth and not words:
+                words = smooth
+        words = [p for p in words if x0 <= p['center'][0] <= x1 and y0 <= p['center'][1] <= y1+h*.08]
+        labels = {p['label'] for p in words}
+        if len(labels) == 1:
+            word = max(words, key=lambda p: p['confidence'])
+            update = {'label': word['label'], 'labelSource': 'tesseract', 'labelConfidence': round(word['confidence']/100, 3)}
+            xa, ya, xb, yb = np.rint(np.array(word['box'])-[left, top, left, top]).astype(int)
+            glyphs = _glyphs(ink[max(0, ya):yb, max(0, xa):xb])
+            pairs = list(zip(word['label'], glyphs)) if len(glyphs) == len(word['label']) else ()
+            return photo, update, pairs, None
+        return photo, None, (), _glyphs(ink)
+
+    workers = _ocr_workers()
+    if workers > 1 and len(photos) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(photos))) as pool:
+            card_results = list(pool.map(_read_card, photos))
+    else:
+        card_results = [_read_card(photo) for photo in photos]
+    for photo, update, pairs, pending_glyphs in card_results:
+        if update is not None:
+            photo.update(update)
+            for digit, glyph in pairs:
+                examples.setdefault(digit, []).append(glyph)
+        elif pending_glyphs is not None:
+            pending.append((photo, pending_glyphs))
     # Printed card numbers share a typeface. When OCR is uncertain, use
     # glyphs it confidently read elsewhere on this sheet, not sequential
     # numbering or a guessed association with the nearest control.

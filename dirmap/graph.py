@@ -1,5 +1,6 @@
 """Native-pixel obstacle checks with a sparse, metre-weighted navigation grid."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
@@ -11,6 +12,7 @@ from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.spatial import cKDTree
 
 from .geometry import Frame, affine_points
+from . import native
 from .native import shortest_paths as native_shortest_paths
 from .protocol import ROUTING_SCHEMA
 
@@ -57,8 +59,14 @@ class RasterGraph:
     adaptive: bool = False
 
     def __post_init__(self):
-        self.tree = cKDTree(self.pixels)
-        self.component_count, self.components = connected_components(self.weights, directed=False)
+        if len(self.pixels) >= 50000 and native.worker_threads(2) > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                tree_future = pool.submit(cKDTree, self.pixels)
+                self.component_count, self.components = connected_components(self.weights, directed=False)
+                self.tree = tree_future.result()
+        else:
+            self.tree = cKDTree(self.pixels)
+            self.component_count, self.components = connected_components(self.weights, directed=False)
 
     def surface_info(self, surface_id='ground'):
         surface_id = surface_id or 'ground'
@@ -414,22 +422,38 @@ def _quadtree_graph(costs, registration, source_hash, edits, step):
     centres, sizes, terrain_values = [], [], []
     count, size = 0, step
     while size:
+        if size == 1:
+            fresh = (padded > 0) & (owners < 0)
+            yy, xx = np.nonzero(fresh)
+            n_new = len(xx)
+            if n_new:
+                owners[yy, xx] = np.arange(count, count+n_new, dtype=np.int32)
+                centres.append(np.column_stack((xx.astype(np.float64), yy.astype(np.float64))))
+                sizes.append(np.ones(n_new, np.float32))
+                terrain_values.append(padded[yy, xx])
+                count += n_new
+            break
         shape = (padded_h//size, size, padded_w//size, size)
-        fresh = ((padded > 0) & (owners < 0)).reshape(shape).all(axis=(1, 3))
         tiles = padded.reshape(shape)
-        fresh &= (tiles.max(axis=(1, 3))-tiles.min(axis=(1, 3))) < 1e-6
+        free_tiles = ((padded > 0) & (owners < 0)).reshape(shape)
+        fresh = free_tiles.all(axis=(1, 3)) & ((tiles.max(axis=(1, 3))-tiles.min(axis=(1, 3))) < 1e-6)
+        del free_tiles, tiles
         yy, xx = np.nonzero(fresh)
-        ids = np.full(fresh.shape, -1, np.int32)
-        ids[yy, xx] = np.arange(count, count+len(xx))
-        expanded = np.repeat(np.repeat(ids, size, axis=0), size, axis=1)
-        assigned = expanded >= 0
-        owners[assigned] = expanded[assigned]
-        centres.append(np.column_stack((xx*size+(size-1)/2, yy*size+(size-1)/2)))
-        sizes.append(np.full(len(xx), size, np.float32))
-        terrain_values.append(padded[yy*size, xx*size])
-        count += len(xx)
+        n_new = len(xx)
+        if n_new:
+            ids = np.full(fresh.shape, -1, np.int32)
+            ids[yy, xx] = np.arange(count, count+n_new, dtype=np.int32)
+            expanded = np.repeat(np.repeat(ids, size, axis=0), size, axis=1)
+            assigned = expanded >= 0
+            owners[assigned] = expanded[assigned]
+            centres.append(np.column_stack((xx*size+(size-1)/2, yy*size+(size-1)/2)))
+            sizes.append(np.full(n_new, size, np.float32))
+            terrain_values.append(padded[yy*size, xx*size])
+            count += n_new
+            del ids, expanded, assigned
+        del fresh
         size //= 2
-    del padded, tiles, expanded, assigned
+    del padded
     if count < 2:
         raise ValueError('配准范围内没有足够可通行区域')
     pixels = np.concatenate(centres)
@@ -445,35 +469,55 @@ def _quadtree_graph(costs, registration, source_hash, edits, step):
         cell_sizes, terrain = cell_sizes[valid], terrain[valid]
         count = len(pixels)
     owners = owners[:height, :width]
-    keys = []
-    for dx, dy in ((1, 0), (0, 1), (1, 1), (-1, 1)):
-        sy, ty = slice(0, height-dy), slice(dy, height)
-        sx = slice(max(0, -dx), min(width, width-dx))
-        tx = slice(max(0, dx), min(width, width+dx))
-        a, b = owners[sy, sx], owners[ty, tx]
-        keep = (a >= 0) & (b >= 0) & (a != b)
-        if dx and dy:
-            keep &= (owners[sy, tx] >= 0) & (owners[ty, sx] >= 0)
-        a, b = a[keep].astype(np.int64), b[keep].astype(np.int64)
-        keys.append(np.minimum(a, b)*count+np.maximum(a, b))
-        del a, b, keep
-    pairs = np.concatenate(keys)
-    del keys
-    # Sorting in place and dropping repeats equals np.unique, several times
-    # faster here and without its extra copies.
-    pairs.sort()
-    pairs = pairs[np.r_[True, pairs[1:] != pairs[:-1]]]
-    a, b = (pairs//count).astype(np.int32), (pairs % count).astype(np.int32)
-    del pairs
-    lengths = np.linalg.norm(positions[a]-positions[b], axis=1)
-    # The line between centres of adjacent square cells crosses their shared
-    # face at this size ratio. Each leaf has a uniform terrain cost.
-    weights = lengths*(terrain[a]*cell_sizes[a]+terrain[b]*cell_sizes[b])/(cell_sizes[a]+cell_sizes[b])
-    sa, sb, slengths, sweights = _uniform_shortcuts(costs, owners, pixels, positions, cell_sizes, terrain, registration)
-    a, b = np.concatenate((a, sa)), np.concatenate((b, sb))
-    lengths, weights = np.concatenate((lengths, slengths)), np.concatenate((weights, sweights))
-    weighted, distances = _symmetric_csr(count, a, b, weights, lengths)
-    del a, b, lengths, weights, sa, sb, slengths, sweights
+    globally_affine = np.allclose(registration.target, affine_points(registration.affine, registration.source),
+                                  rtol=0, atol=1e-9)
+    pieces = None if globally_affine else registration.pieces(pixels)
+    size_vals = np.unique(cell_sizes).astype(np.int32)
+    sc_ptr = [0]
+    sc_xy = []
+    for s in size_vals.tolist():
+        origin = np.full(2, (s-1)/2)
+        for dx, dy in ((2, 1), (-2, 1), (1, 2), (-1, 2)):
+            offs = segment_pixels(origin, origin+[dx*s, dy*s])
+            sc_xy.append(offs.astype(np.int32))
+            sc_ptr.append(sc_ptr[-1]+len(offs))
+    sc_xy_arr = np.vstack(sc_xy) if sc_xy else np.empty((0, 2), np.int32)
+    built = native.quadtree_csr(owners, costs, pixels, positions, cell_sizes, terrain, pieces,
+                                size_vals, np.asarray(sc_ptr, np.int32), sc_xy_arr)
+    if built is not None:
+        indptr, col, edge_w, edge_l = built
+        weighted = csr_matrix((edge_w, col, indptr), shape=(count, count))
+        distances = csr_matrix((edge_l, col.copy(), indptr.copy()), shape=(count, count))
+    else:
+        keys = []
+        for dx, dy in ((1, 0), (0, 1), (1, 1), (-1, 1)):
+            sy, ty = slice(0, height-dy), slice(dy, height)
+            sx = slice(max(0, -dx), min(width, width-dx))
+            tx = slice(max(0, dx), min(width, width+dx))
+            a, b = owners[sy, sx], owners[ty, tx]
+            keep = (a >= 0) & (b >= 0) & (a != b)
+            if dx and dy:
+                keep &= (owners[sy, tx] >= 0) & (owners[ty, sx] >= 0)
+            a, b = a[keep].astype(np.int64), b[keep].astype(np.int64)
+            keys.append(np.minimum(a, b)*count+np.maximum(a, b))
+            del a, b, keep
+        pairs = np.concatenate(keys)
+        del keys
+        # Sorting in place and dropping repeats equals np.unique, several times
+        # faster here and without its extra copies.
+        pairs.sort()
+        pairs = pairs[np.r_[True, pairs[1:] != pairs[:-1]]]
+        a, b = (pairs//count).astype(np.int32), (pairs % count).astype(np.int32)
+        del pairs
+        lengths = np.linalg.norm(positions[a]-positions[b], axis=1)
+        # The line between centres of adjacent square cells crosses their shared
+        # face at this size ratio. Each leaf has a uniform terrain cost.
+        weights = lengths*(terrain[a]*cell_sizes[a]+terrain[b]*cell_sizes[b])/(cell_sizes[a]+cell_sizes[b])
+        sa, sb, slengths, sweights = _uniform_shortcuts(costs, owners, pixels, positions, cell_sizes, terrain, registration)
+        a, b = np.concatenate((a, sa)), np.concatenate((b, sb))
+        lengths, weights = np.concatenate((lengths, slengths)), np.concatenate((weights, sweights))
+        weighted, distances = _symmetric_csr(count, a, b, weights, lengths)
+        del a, b, lengths, weights, sa, sb, slengths, sweights
     digest = hashlib.sha256(json.dumps({'source': source_hash, 'registration': registration.as_dict(),
                                         'edits': edits, 'step': step, 'schema': ROUTING_SCHEMA}, sort_keys=True).encode())
     digest.update(domain_signature(registration))

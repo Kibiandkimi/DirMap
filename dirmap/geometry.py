@@ -10,6 +10,8 @@ import cv2
 import numpy as np
 from scipy.spatial import Delaunay
 
+from . import native
+
 
 @dataclass(frozen=True)
 class Frame:
@@ -223,24 +225,44 @@ class Registration:
                 for y in range(lo[1], hi[1]+1):
                     for x in range(lo[0], hi[0]+1):
                         buckets.setdefault(int(y*shape[0]+x), []).append(triangle)
-            self._inverse_grid = lower, span, shape, buckets, np.array(transforms), np.array(anchors)
+            transforms_arr = np.ascontiguousarray(transforms, dtype=np.float64)
+            anchors_arr = np.ascontiguousarray(anchors, dtype=np.float64)
+            source_tris = np.ascontiguousarray(self.source[self.tri.simplices], dtype=np.float64)
+            n_cells = int(shape[0]*shape[1])
+            bucket_offsets = np.zeros(n_cells+1, dtype=np.int32)
+            flat_tris = []
+            for cell_id in range(n_cells):
+                entries = buckets.get(cell_id)
+                if entries:
+                    flat_tris.extend(entries)
+                bucket_offsets[cell_id+1] = len(flat_tris)
+            bucket_tris = np.ascontiguousarray(flat_tris, dtype=np.int32)
+            self._inverse_grid = (lower, span, shape, buckets, transforms_arr, anchors_arr,
+                                  bucket_offsets, bucket_tris, source_tris)
             self._inverse_domain = domain
-        lower, span, shape, buckets, transforms, anchors = self._inverse_grid
-        finite = np.isfinite(points).all(axis=1)
-        candidates = np.flatnonzero(finite & np.all((points >= lower) & (points <= lower+span), axis=1))
-        cells = np.minimum(shape-1, np.floor((points[candidates]-lower)/span*shape).astype(int))
-        keys = cells[:, 1]*shape[0]+cells[:, 0]
-        order = np.argsort(keys)
-        keys, candidates = keys[order], candidates[order]
-        unique, offsets = np.unique(keys, return_index=True)
-        for key, begin, end in zip(unique, offsets, np.r_[offsets[1:], len(keys)]):
-            indexes = candidates[begin:end]
-            for triangle in buckets.get(int(key), []):
-                weights01 = (points[indexes]-anchors[triangle]) @ transforms[triangle].T
-                weights = np.column_stack((weights01, 1-weights01.sum(axis=1)))
-                keep = np.all(weights >= -1e-7, axis=1)
-                result[indexes[keep]] = weights[keep] @ self.source[self.tri.simplices[triangle]]
-                piece[indexes[keep]] = triangle
+        (lower, span, shape, buckets, transforms, anchors,
+         bucket_offsets, bucket_tris, source_tris) = self._inverse_grid
+        located = native.locate_triangles(points, lower, span, shape,
+                                          bucket_offsets, bucket_tris, transforms, anchors, source_tris)
+        if located is not None:
+            result, piece = located
+            finite = np.isfinite(points).all(axis=1)
+        else:
+            finite = np.isfinite(points).all(axis=1)
+            candidates = np.flatnonzero(finite & np.all((points >= lower) & (points <= lower+span), axis=1))
+            cells = np.minimum(shape-1, np.floor((points[candidates]-lower)/span*shape).astype(int))
+            keys = cells[:, 1]*shape[0]+cells[:, 0]
+            order = np.argsort(keys)
+            keys, candidates = keys[order], candidates[order]
+            unique, offsets = np.unique(keys, return_index=True)
+            for key, begin, end in zip(unique, offsets, np.r_[offsets[1:], len(keys)]):
+                indexes = candidates[begin:end]
+                for triangle in buckets.get(int(key), []):
+                    weights01 = (points[indexes]-anchors[triangle]) @ transforms[triangle].T
+                    weights = np.column_stack((weights01, 1-weights01.sum(axis=1)))
+                    keep = np.all(weights >= -1e-7, axis=1)
+                    result[indexes[keep]] = weights[keep] @ self.source[self.tri.simplices[triangle]]
+                    piece[indexes[keep]] = triangle
         if domain is not None:
             outside = finite & np.any((points < lower) | (points > lower+span), axis=1)
             if outside.any():

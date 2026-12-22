@@ -48,10 +48,12 @@ def lower_level_hatching(image, controls):
         return empty, empty.copy(), []
     half_width = max(1.3, radius*.07+.5)
     thin = cv2.distanceTransform(grey.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE) <= half_width
+    h, w = shape
     positive, negative = np.zeros(shape, bool), np.zeros(shape, bool)
     for offset in range(1, max(3, round(radius*.18))+1):
-        positive |= _shift(light, offset, offset)
-        negative |= _shift(light, -offset, -offset)
+        if offset < h and offset < w:
+            positive[offset:, offset:] |= light[:-offset, :-offset]
+            negative[:-offset, :-offset] |= light[offset:, offset:]
     protected_edges = cv2.dilate(dark, np.ones((3, 3), np.uint8)) > 0
     narrow = (grey & thin & positive & negative & ~protected_edges).astype(np.uint8)
     del light, thin, positive, negative, dark, protected_edges
@@ -62,9 +64,12 @@ def lower_level_hatching(image, controls):
         return empty, empty.copy(), []
     seed = np.zeros(shape, bool)
     for period in range(2, max(5, round(radius*.6))+1):
-        ahead, behind = _shift(lines, period, period), _shift(lines, -period, -period)
-        seed |= lines & ((ahead & behind) | (ahead & _shift(lines, period*2, period*2))
-                         | (behind & _shift(lines, -period*2, -period*2)))
+        p2 = period*2
+        if p2 < h and p2 < w:
+            triplet = lines[period:-period, period:-period] & lines[:-p2, :-p2] & lines[p2:, p2:]
+            seed[period:-period, period:-period] |= triplet
+            seed[p2:, p2:] |= triplet
+            seed[:-p2, :-p2] |= triplet
     del lines
     join = max(5, round(radius*.45)) | 1
     square = np.ones((join, join), np.uint8)

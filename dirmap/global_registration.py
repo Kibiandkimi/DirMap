@@ -174,20 +174,42 @@ def reference_rasters(reference, cell, bounds=None):
     lower, upper = robust if bounds is None else bounds
     shape = tuple(np.ceil((np.asarray(upper)-lower)/cell).astype(int)[::-1]+1)
     origin = np.array([lower[0], upper[1]])
-    to_cells = lambda p: np.rint((np.asarray(p, float)-origin)*[1/cell, -1/cell]*16).astype(np.int32)
+    inv_cell = 16./cell
+    ox, oy = float(origin[0]), float(origin[1])
     rasters = {kind: np.zeros(shape, np.float32) for kind in CHANNELS}
     # A feature wholly beyond the raster draws nothing; skipping it leaves
     # every raster value unchanged.
-    columns = np.column_stack(((boxes[:, 0]-origin[0])/cell, (boxes[:, 2]-origin[0])/cell))
-    rows = np.column_stack(((origin[1]-boxes[:, 3])/cell, (origin[1]-boxes[:, 1])/cell))
+    columns = np.column_stack(((boxes[:, 0]-ox)/cell, (boxes[:, 2]-ox)/cell))
+    rows = np.column_stack(((oy-boxes[:, 3])/cell, (oy-boxes[:, 1])/cell))
     visible = ((columns[:, 1] >= -2) & (columns[:, 0] <= shape[1]+1)
                & (rows[:, 1] >= -2) & (rows[:, 0] <= shape[0]+1))
-    for index in np.flatnonzero(visible):
+    poly_groups = {kind: [] for kind in CHANNELS}
+    line_groups = {kind: [] for kind in CHANNELS}
+    for index in np.flatnonzero(visible).tolist():
         kind, polygon, points = drawn[index]
-        if polygon:
-            cv2.fillPoly(rasters[kind], [to_cells(points)], 1., cv2.LINE_8, 4)
-        else:
-            cv2.polylines(rasters[kind], [to_cells(points)], False, 1., 1, cv2.LINE_8, 4)
+        (poly_groups if polygon else line_groups)[kind].append(points)
+    for kind in CHANNELS:
+        polys = poly_groups[kind]
+        if polys:
+            lengths = [len(p) for p in polys]
+            cat = np.vstack(polys)
+            pts = np.empty_like(cat, dtype=np.int32)
+            pts[:, 0] = np.rint((cat[:, 0]-ox)*inv_cell)
+            pts[:, 1] = np.rint((oy-cat[:, 1])*inv_cell)
+            splits = np.cumsum(lengths[:-1]).tolist()
+            # Draw each polygon individually to preserve union semantics (a single
+            # multi-polygon cv2.fillPoly uses even-odd filling and carves overlaps).
+            for poly in (np.split(pts, splits) if splits else [pts]):
+                cv2.fillPoly(rasters[kind], [poly], 1., cv2.LINE_8, 4)
+        lines = line_groups[kind]
+        if lines:
+            lengths = [len(p) for p in lines]
+            cat = np.vstack(lines)
+            pts = np.empty_like(cat, dtype=np.int32)
+            pts[:, 0] = np.rint((cat[:, 0]-ox)*inv_cell)
+            pts[:, 1] = np.rint((oy-cat[:, 1])*inv_cell)
+            splits = np.cumsum(lengths[:-1]).tolist()
+            cv2.polylines(rasters[kind], np.split(pts, splits) if splits else [pts], False, 1., 1, cv2.LINE_8, 4)
     result = {}
     for kind, raster in rasters.items():
         raster = cv2.GaussianBlur(raster, (0, 0), 1.)
@@ -206,30 +228,90 @@ def sheet_layers(features, paths, footprint):
     return layers, np.asarray(footprint, float)
 
 
+_PACKED_CACHE = {}
+_PACKED_LOCK = threading.Lock()
+
+
+def _packed_polygons(polygons):
+    """Pack a list of polygon arrays into one contiguous array + split offsets for single-call cv2.fillPoly."""
+    if not polygons:
+        return None
+    key = id(polygons)
+    with _PACKED_LOCK:
+        entry = _PACKED_CACHE.get(key)
+        if entry is not None and entry[0] is polygons and len(polygons) == entry[1]:
+            return entry[2]
+    lengths = [len(p) for p in polygons if len(p)]
+    if not lengths:
+        return None
+    pts = np.ascontiguousarray(np.vstack([np.asarray(p, dtype=np.float64).reshape(-1, 2) for p in polygons if len(p)]))
+    splits = np.cumsum(lengths[:-1]).tolist()
+    packed = (pts, splits)
+    with _PACKED_LOCK:
+        if len(_PACKED_CACHE) > 64:
+            _PACKED_CACHE.clear()
+        _PACKED_CACHE[key] = (polygons, len(polygons), packed)
+    return packed
+
+
+_CV2_THREAD_LOCK = threading.Lock()
+_CV2_SINGLE_DEPTH = 0
+_CV2_SAVED_THREADS = None
+
+
+@contextlib.contextmanager
+def _single_thread_cv2(enable):
+    global _CV2_SINGLE_DEPTH, _CV2_SAVED_THREADS
+    if not enable:
+        yield
+        return
+    with _CV2_THREAD_LOCK:
+        if _CV2_SINGLE_DEPTH == 0:
+            _CV2_SAVED_THREADS = cv2.getNumThreads()
+            if _CV2_SAVED_THREADS != 1:
+                cv2.setNumThreads(1)
+        _CV2_SINGLE_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _CV2_THREAD_LOCK:
+            _CV2_SINGLE_DEPTH -= 1
+            if _CV2_SINGLE_DEPTH == 0 and _CV2_SAVED_THREADS is not None:
+                if _CV2_SAVED_THREADS != 1:
+                    cv2.setNumThreads(_CV2_SAVED_THREADS)
+                _CV2_SAVED_THREADS = None
+
+
 def _draw(layers, footprint, linear, cell, channels, raw=False):
     """Rasterise the sheet under one linear map (working px -> cells).
 
     Layers come back zero-mean within the footprint and of unit norm, with
     a weight; `raw` returns the blurred layers themselves.
     """
-    corners = footprint @ linear.T
+    linear_t = np.asarray(linear, dtype=np.float64).T
+    corners = footprint @ linear_t
     offset = corners.min(axis=0)-4
     size = np.ceil(corners.max(axis=0)-offset+4).astype(int)
-    shape = (size[1], size[0])
-    to_cells = lambda p: np.rint((np.asarray(p) @ linear.T-offset)*16).astype(np.int32)
+    shape = (int(size[1]), int(size[0]))
+    fp_cells = np.rint((footprint @ linear_t-offset)*16).astype(np.int32)
     support = np.zeros(shape, np.float32)
-    cv2.fillPoly(support, [to_cells(footprint)], 1., cv2.LINE_8, 4)
+    cv2.fillPoly(support, [fp_cells], 1., cv2.LINE_8, 4)
     inside = support > 0
     drawn = {}
     for kind in channels:
         raster = np.zeros(shape, np.float32)
         if kind == 'path':
-            cells = np.rint(layers['path'] @ linear.T-offset).astype(int)
-            if len(cells):
-                raster[cells[:, 1].clip(0, shape[0]-1), cells[:, 0].clip(0, shape[1]-1)] = 1.
+            path_pts = layers['path']
+            if len(path_pts):
+                cells = np.rint(path_pts @ linear_t-offset).astype(np.int32)
+                raster[np.clip(cells[:, 1], 0, shape[0]-1), np.clip(cells[:, 0], 0, shape[1]-1)] = 1.
         else:
-            for polygon in layers[kind]:
-                cv2.fillPoly(raster, [to_cells(polygon)], 1., cv2.LINE_8, 4)
+            packed = _packed_polygons(layers[kind])
+            if packed is not None:
+                all_pts, splits = packed
+                transformed = np.rint((all_pts @ linear_t-offset)*16).astype(np.int32)
+                for poly in (np.split(transformed, splits) if splits else [transformed]):
+                    cv2.fillPoly(raster, [poly], 1., cv2.LINE_8, 4)
         evidence = float(np.count_nonzero(raster[inside]))
         if not evidence:
             # Ink just outside the map can blur into it. That is not an
@@ -249,6 +331,13 @@ def _draw(layers, footprint, linear, cell, channels, raw=False):
 
 def _peaks(score, count, separation):
     """Strongest well separated maxima of a correlation surface."""
+    if count <= 0:
+        return []
+    if count == 1:
+        index = int(np.argmax(score))
+        row, col = divmod(index, score.shape[1])
+        value = float(score[row, col])
+        return [(value, row, col)] if np.isfinite(value) else []
     work = score.copy()
     result = []
     for _ in range(count):
@@ -262,6 +351,31 @@ def _peaks(score, count, separation):
     return result
 
 
+def _fft_workers(cap=16):
+    cpus = os.cpu_count() or 2
+    if cpus <= 2:
+        raw_fft = os.environ.get('DIRMAP_FFT_WORKERS')
+        if raw_fft:
+            try:
+                return max(1, min(cap, int(raw_fft)))
+            except ValueError:
+                pass
+        return 1
+    raw_workers = os.environ.get('DIRMAP_FFT_WORKERS') or os.environ.get('DIRMAP_THREADS')
+    try:
+        workers = int(raw_workers) if raw_workers else min(cap, cpus)
+    except ValueError:
+        workers = min(cap, cpus)
+    return max(1, min(cap, workers))
+
+
+def _rfft2_pruned(stack, shape):
+    """2D real FFT of zero-padded small templates without transforming empty tail rows."""
+    if stack.shape[-2] < shape[0]:
+        return fft.fft(fft.rfft(stack, n=shape[1], axis=-1), n=shape[0], axis=-2)
+    return fft.rfft2(stack, s=shape, axes=(-2, -1))
+
+
 def _spectra(raster, shape):
     """Spectra of a place raster and of its square, reused within a registration."""
     memo = getattr(_LOCAL, 'memo', None)
@@ -269,13 +383,15 @@ def _spectra(raster, shape):
     cached = memo.get(key) if memo is not None else None
     if cached is not None and cached[0] is raster:
         return cached[1]
-    spectra = fft.rfft2(raster, shape), fft.rfft2(raster**2, shape)
+    pair = np.stack((raster, raster*raster), axis=0)
+    both = _rfft2_pruned(pair, shape)
+    spectra = (both[0], both[1])
     if memo is not None:
         memo.put(key, (raster, spectra), sum(part.nbytes for part in spectra))
     return spectra
 
 
-def _correlate(layers, footprint, rasters, origin, cell, poses, peaks=2):
+def _correlate(layers, footprint, rasters, origin, cell, poses, peaks=2, max_workers=None):
     """Masked normalised cross-correlation of every pose and translation.
 
     Per layer, the sheet raster has zero mean within its footprint and unit
@@ -301,19 +417,47 @@ def _correlate(layers, footprint, rasters, origin, cell, poses, peaks=2):
         if not drawn:
             return []
         count = float(support.sum())
-        window = np.conj(fft.rfft2(support, shape))
+        active_kinds = list(drawn)
+        n_active = len(active_kinds)
+        # Single batched pruned forward FFT for support + all active sheet layers.
+        fwd_stack = np.empty((1+n_active, canvas[0], canvas[1]), dtype=np.float32)
+        fwd_stack[0] = support
+        weights = []
+        for idx, kind in enumerate(active_kinds, 1):
+            raster, weight = drawn[kind]
+            fwd_stack[idx] = raster
+            weights.append(weight)
+        fwd_spec = _rfft2_pruned(fwd_stack, shape)
+        window = np.conj(fwd_spec[0])
         total = np.zeros(shape, np.float32)
-        for kind, (raster, weight) in drawn.items():
-            plain, squared = spectra[kind]
-            numerator = fft.irfft2(np.conj(fft.rfft2(raster, shape))*plain, shape)
-            local_sum = fft.irfft2(window*plain, shape)
-            variance = fft.irfft2(window*squared, shape)-local_sum**2/count
-            # An almost empty quarter of the place is not evidence; floor
-            # its variance at a tenth of the place's typical variance.
-            total += weight*numerator/np.sqrt(np.maximum(variance, max(floors[kind]*count, 1e-12)))
+        plane_bytes = shape[0]*shape[1]*4
+        # Batch all 3*n_active inverse FFTs only when the scratch footprint stays small;
+        # on large canvases stream one channel at a time to keep RAM bounded.
+        if plane_bytes*(3*n_active) <= (24 << 20):
+            inv_stack = np.empty((3*n_active, shape[0], shape[1]//2+1), dtype=np.complex64)
+            for idx, kind in enumerate(active_kinds):
+                plain, squared = spectra[kind]
+                inv_stack[3*idx] = np.conj(fwd_spec[idx+1])*plain
+                inv_stack[3*idx+1] = window*plain
+                inv_stack[3*idx+2] = window*squared
+            inv_out = fft.irfft2(inv_stack, s=shape, axes=(-2, -1))
+            del inv_stack
+            for idx, (kind, weight) in enumerate(zip(active_kinds, weights)):
+                numerator = inv_out[3*idx]
+                local_sum = inv_out[3*idx+1]
+                variance = inv_out[3*idx+2]-local_sum*local_sum/count
+                total += np.float32(weight)*numerator/np.sqrt(np.maximum(variance, np.float32(max(floors[kind]*count, 1e-12))))
+            del inv_out
+        else:
+            for idx, (kind, weight) in enumerate(zip(active_kinds, weights)):
+                plain, squared = spectra[kind]
+                numerator = fft.irfft2(np.conj(fwd_spec[idx+1])*plain, shape)
+                local_sum = fft.irfft2(window*plain, shape)
+                variance = fft.irfft2(window*squared, shape)-local_sum*local_sum/count
+                total += np.float32(weight)*numerator/np.sqrt(np.maximum(variance, np.float32(max(floors[kind]*count, 1e-12))))
         # A few blue specks must not outvote hundreds of roofs: each layer
         # counts by the square root of the cells it marks on the sheet.
-        total /= sum(weight for _, weight in drawn.values())
+        total /= np.float32(sum(weights))
         # The teacher frames the place around the sheet: at least half of
         # the sheet's bounding box must lie within the place.
         inside = np.outer(overlap(shift_rows, canvas[0], reference_shape[0]), overlap(shift_cols, canvas[1], reference_shape[1]))
@@ -325,21 +469,17 @@ def _correlate(layers, footprint, rasters, origin, cell, poses, peaks=2):
             hits.append((value, scale, angle, matrix))
         return hits
 
-    raw_workers = os.environ.get('DIRMAP_FFT_WORKERS') or os.environ.get('DIRMAP_THREADS')
+    workers = _fft_workers(16) if max_workers is None else max(1, int(max_workers))
     cpus = os.cpu_count() or 2
-    default_workers = 1 if cpus <= 2 else min(12, cpus)
-    try:
-        workers = int(raw_workers) if raw_workers else default_workers
-    except ValueError:
-        workers = default_workers
-    workers = max(1, min(12, workers))
-    # Cap concurrency when the padded FFT canvas is large to stay memory-safe.
-    canvas_bytes = shape[0]*shape[1]*8
-    if canvas_bytes > 32 << 20:
-        workers = min(workers, 4 if cpus > 4 else 2)
+    # Cap concurrency by per-pose working set so large canvases stay memory-safe.
+    per_pose_bytes = shape[0]*shape[1]*4*(min(3*len(channels), 6)+2)
+    if per_pose_bytes > (32 << 20):
+        workers = min(workers, 4 if cpus > 4 else 1)
+    elif per_pose_bytes > (16 << 20):
+        workers = min(workers, 6 if cpus > 4 else 2)
     found = []
     if workers > 1 and len(poses) > 1:
-        with ThreadPoolExecutor(max_workers=min(workers, len(poses))) as pool:
+        with _single_thread_cv2(True), ThreadPoolExecutor(max_workers=min(workers, len(poses))) as pool:
             for hits in pool.map(score_pose, poses):
                 found.extend(hits)
     else:
@@ -429,20 +569,39 @@ def search(layers, footprint, reference, scales, angles, keep=6, coarse=16, coar
             sweep += _correlate(layers, footprint, rasters, origin, cell, [(s, a) for s in members for a in angles[::2]])
     if not sweep:
         raise NoEvidence('参照与原图没有共同的建筑、水体或道路可供搜索')
-    refined = []
     # A near-true sweep peak can lie within a tenth of the sheet of a
     # stronger peak at a quite different scale; merged into it, it would
     # never be refined at its own scale.
-    for value, scale, angle, matrix in _distinct(sweep, footprint, coarse, scale_window=SCALE_STEP**2):
-        cell = _cell(scale*diagonal, 128)
-        corners = affine_points(matrix, footprint)
-        margin = max(120., 15*cell)
-        local, local_origin = reference_rasters(reference, cell, (corners.min(axis=0)-margin, corners.max(axis=0)+margin))
-        local = {kind: raster for kind, raster in local.items() if usable(kind)}
-        if not local:
-            continue
-        poses = [(scale*SCALE_STEP**k, angle+d) for k in (-2, -1, 0, 1, 2) for d in (-3, -1.5, 0, 1.5, 3)]
-        refined += _correlate(layers, footprint, local, local_origin, cell, poses, peaks=1)
+    top_peaks = _distinct(sweep, footprint, coarse, scale_window=SCALE_STEP**2)
+    parent_memo = _memo(reference)
+    workers = _fft_workers(16)
+
+    def _refine_peak(item):
+        _, scale, angle, matrix = item
+        prev_memo = getattr(_LOCAL, 'memo', None)
+        _LOCAL.memo = parent_memo
+        try:
+            cell = _cell(scale*diagonal, 128)
+            corners = affine_points(matrix, footprint)
+            margin = max(120., 15*cell)
+            local, local_origin = reference_rasters(reference, cell, (corners.min(axis=0)-margin, corners.max(axis=0)+margin))
+            local = {kind: raster for kind, raster in local.items() if usable(kind)}
+            if not local:
+                return []
+            poses = [(scale*SCALE_STEP**k, angle+d) for k in (-2, -1, 0, 1, 2) for d in (-3, -1.5, 0, 1.5, 3)]
+            inner_w = 1 if (workers > 1 and len(top_peaks) >= 4) else None
+            return _correlate(layers, footprint, local, local_origin, cell, poses, peaks=1, max_workers=inner_w)
+        finally:
+            _LOCAL.memo = prev_memo
+
+    refined = []
+    if workers > 1 and len(top_peaks) >= 4:
+        with _single_thread_cv2(True), ThreadPoolExecutor(max_workers=min(workers, len(top_peaks))) as pool:
+            for hits in pool.map(_refine_peak, top_peaks):
+                refined.extend(hits)
+    else:
+        for item in top_peaks:
+            refined.extend(_refine_peak(item))
     # A local search window can omit reference ink beyond its edge. Its
     # peak is a proposal score, not the common whole-sheet comparison:
     # using it as a rival's final score can veto a correct, measured fit.
@@ -483,6 +642,13 @@ def scale_range(footprint, controls, reference, hint=None):
 
 def sheet_evidence(image, cartography, result):
     """The sheet's layers and outline, plus its printed paths if any."""
+    memo = getattr(_LOCAL, 'memo', None)
+    key = ('sheet_evidence', id(image), id(cartography), id(result))
+    if memo is not None:
+        with memo.lock:
+            cached = memo.values.get(key)
+        if cached is not None and cached[0][0] is image and cached[0][1] is cartography and cached[0][2] is result:
+            return cached[1]
     from .network_registration import registration_footprint, printed_paths
     diagnostics = {}
     try:
@@ -495,7 +661,11 @@ def sheet_evidence(image, cartography, result):
         paths, extraction = np.empty((0, 2)), None
         footprint = outline/factor if outline is not None else np.array([[0, 0], [w, 0], [w, h], [0, h]], float)
     layers, footprint = sheet_layers(result['features'], paths, footprint)
-    return layers, footprint, extraction
+    out = (layers, footprint, extraction)
+    if memo is not None:
+        with memo.lock:
+            memo.values[key] = ((image, cartography, result), out)
+    return out
 
 
 def expanded_paths(image, footprint, *, linear_ink=False, darker_than_fill=False):
@@ -702,59 +872,90 @@ def refine(image, cartography, result, reference, seeds, extraction, layers, foo
                 pass
     parent_memo = _memo(reference)
 
+    total_workers = _fft_workers(16)
+    seed_workers = min(total_workers, len(seeds)) if (total_workers > 1 and len(seeds) > 1) else 1
+    inner_fft_workers = max(1, total_workers//seed_workers) if seed_workers > 1 else None
+
     def refine_seed(seed):
         prev_memo = getattr(_LOCAL, 'memo', None)
         _LOCAL.memo = parent_memo
         seed_attempts, seed_failures = [], []
         try:
-            try:
-                seed_attempts.append(layer_correlation_register(layers, footprint, reference, seed))
-            except BlockFitError as exc:
-                seed_failures.append(str(exc))
-                if exc.observed_blocks >= 3:
-                    for blocks, fine_cells in FINE_BLOCK_PASSES:
-                        try:
-                            reg, quality = layer_correlation_register(layers, footprint, reference, seed,
-                                                                      blocks=blocks, fine_cells=fine_cells)
-                            seed_attempts.append((reg, {**quality, 'fineBlockRefinement': True}))
-                            break
-                        except ValueError as finer:
-                            seed_failures.append(str(finer))
-            except ValueError as exc:
-                seed_failures.append(str(exc))
-            if extraction is not None:
+            def _do_layer():
+                att, fail = [], []
+                prev = getattr(_LOCAL, 'memo', None)
+                _LOCAL.memo = parent_memo
                 try:
-                    seed_attempts.append(road_fit(cartography, reference, image, seed, extraction))
-                except ValueError as exc:
-                    seed_failures.append(str(exc))
-            if street_paths is not None:
+                    try:
+                        att.append(layer_correlation_register(layers, footprint, reference, seed, max_workers=inner_fft_workers))
+                    except BlockFitError as exc:
+                        fail.append(str(exc))
+                        if exc.observed_blocks >= 3:
+                            for blocks, fine_cells in FINE_BLOCK_PASSES:
+                                try:
+                                    reg, quality = layer_correlation_register(layers, footprint, reference, seed,
+                                                                              blocks=blocks, fine_cells=fine_cells,
+                                                                              max_workers=inner_fft_workers)
+                                    att.append((reg, {**quality, 'fineBlockRefinement': True}))
+                                    break
+                                except ValueError as finer:
+                                    fail.append(str(finer))
+                    except ValueError as exc:
+                        fail.append(str(exc))
+                finally:
+                    _LOCAL.memo = prev
+                return att, fail
+
+            def _do_road(paths_arg, streets_only=False):
+                att, fail = [], []
+                prev = getattr(_LOCAL, 'memo', None)
+                _LOCAL.memo = parent_memo
                 try:
-                    seed_attempts.append(road_fit(cartography, reference, image, seed, street_paths, streets_only=True))
+                    att.append(road_fit(cartography, reference, image, seed, paths_arg, streets_only=streets_only))
                 except ValueError as exc:
-                    seed_failures.append(str(exc))
-            try:
-                reg, quality = auto_register(result['features'], reference, result['width'], result['height'], initial=seed)
-            except ValueError as exc:
-                seed_failures.append(str(exc))
-            else:
-                if quality['medianErrorM'] <= 8 and quality['p95ErrorM'] <= 18:
-                    if quality['validationObjectCount'] < 3:
-                        quality = {**quality, 'thinValidation': True}
-                    seed_attempts.append((reg, quality))
+                    fail.append(str(exc))
+                finally:
+                    _LOCAL.memo = prev
+                return att, fail
+
+            def _do_objects():
+                att, fail = [], []
+                try:
+                    reg, quality = auto_register(result['features'], reference, result['width'], result['height'], initial=seed)
+                except ValueError as exc:
+                    fail.append(str(exc))
                 else:
-                    seed_failures.append(f'候选位置的留出地物误差过大（P95 {quality["p95ErrorM"]} m）')
+                    if quality['medianErrorM'] <= 8 and quality['p95ErrorM'] <= 18:
+                        if quality['validationObjectCount'] < 3:
+                            quality = {**quality, 'thinValidation': True}
+                        att.append((reg, quality))
+                    else:
+                        fail.append(f'候选位置的留出地物误差过大（P95 {quality["p95ErrorM"]} m）')
+                return att, fail
+
+            tasks = [_do_layer]
+            if extraction is not None:
+                tasks.append(lambda: _do_road(extraction, False))
+            if street_paths is not None:
+                tasks.append(lambda: _do_road(street_paths, True))
+            tasks.append(_do_objects)
+
+            if seed_workers == 1 and total_workers > 1 and len(tasks) > 1:
+                with ThreadPoolExecutor(max_workers=min(total_workers, len(tasks))) as sub_pool:
+                    for att, fail in [f.result() for f in [sub_pool.submit(fn) for fn in tasks]]:
+                        seed_attempts.extend(att)
+                        seed_failures.extend(fail)
+            else:
+                for fn in tasks:
+                    att, fail = fn()
+                    seed_attempts.extend(att)
+                    seed_failures.extend(fail)
             return seed_attempts, seed_failures
         finally:
             _LOCAL.memo = prev_memo
 
-    cpus = os.cpu_count() or 2
-    raw_t = os.environ.get('DIRMAP_THREADS')
-    try:
-        seed_workers = int(raw_t) if raw_t else (1 if cpus <= 2 else min(4, cpus))
-    except ValueError:
-        seed_workers = 1 if cpus <= 2 else min(4, cpus)
-    if seed_workers > 1 and len(seeds) > 1:
-        with ThreadPoolExecutor(max_workers=min(seed_workers, len(seeds))) as pool:
+    if seed_workers > 1:
+        with ThreadPoolExecutor(max_workers=seed_workers) as pool:
             for sa, sf in pool.map(refine_seed, seeds):
                 attempts.extend(sa)
                 failures.extend(sf)
@@ -786,7 +987,7 @@ def _similarity(source, target):
     return np.column_stack((linear, mean_t-linear @ (mean_s*[1., -1.])))
 
 
-def layer_correlation_register(layers, footprint, reference, seed, blocks=5, cells=192, fine_cells=None):
+def layer_correlation_register(layers, footprint, reference, seed, blocks=5, cells=192, fine_cells=None, max_workers=None):
     """Fit a searched pose by correlating the sheet block by block.
 
     Refines the pose with fine scale, rotation and translation steps, then
@@ -810,7 +1011,7 @@ def layer_correlation_register(layers, footprint, reference, seed, blocks=5, cel
         raise ValueError('候选位置附近没有可比对的参照图层')
     angle = _angle(seed)
     poses = [(scale*1.01**k, angle+d) for k in range(-3, 4) for d in np.arange(-1.5, 1.6, .5)]
-    found = _correlate(layers, footprint, rasters, origin, cell, poses, peaks=1)
+    found = _correlate(layers, footprint, rasters, origin, cell, poses, peaks=1, max_workers=max_workers)
     if not found:
         raise ValueError('候选位置无法细化')
     pose = max(found, key=lambda item: item[0])[3]
@@ -822,7 +1023,7 @@ def layer_correlation_register(layers, footprint, reference, seed, blocks=5, cel
         rasters = {kind: raster for kind, raster in rasters.items() if usable(kind)}
         scale, angle = math.sqrt(abs(np.linalg.det(pose[:, :2]))), _angle(pose)
         poses = [(scale*1.003**k, angle+d) for k in range(-2, 3) for d in np.arange(-.5, .6, .25)]
-        found = _correlate(layers, footprint, rasters, origin, cell, poses, peaks=1)
+        found = _correlate(layers, footprint, rasters, origin, cell, poses, peaks=1, max_workers=max_workers)
         if not found:
             raise ValueError('候选位置无法细化')
         pose = max(found, key=lambda item: item[0])[3]
@@ -1065,8 +1266,29 @@ def dense_refinement(image, cartography, result, reference, reg, quality):
     """
     from .pose_refinement import refine, reference_linework, sheet_linework
     layers, footprint, _ = sheet_evidence(image, cartography, result)
-    sheet = sheet_linework(cartography, footprint, layers, reg.affine)
-    refined, report = refine(reg, footprint, sheet, reference_linework(reference))
+    memo = _memo(reference)
+    ref_lines = None
+    if memo is not None:
+        with memo.lock:
+            cached = memo.values.get('reference_linework')
+        if cached is not None:
+            ref_lines = cached[1]
+    if ref_lines is None:
+        # Compute sheet_linework and reference_linework concurrently on multi-core workers.
+        if _fft_workers(4) > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ref_fut = pool.submit(reference_linework, reference)
+                sheet = sheet_linework(cartography, footprint, layers, reg.affine)
+                ref_lines = ref_fut.result()
+        else:
+            sheet = sheet_linework(cartography, footprint, layers, reg.affine)
+            ref_lines = reference_linework(reference)
+        if memo is not None:
+            with memo.lock:
+                memo.values['reference_linework'] = (None, ref_lines)
+    else:
+        sheet = sheet_linework(cartography, footprint, layers, reg.affine)
+    refined, report = refine(reg, footprint, sheet, ref_lines)
     del sheet
     log = {key: report[key] for key in REFINEMENT_LOG_KEYS if key in report}
     if report['decision'] == 'keep':

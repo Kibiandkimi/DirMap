@@ -59,6 +59,19 @@ def _sheet_radius(shape, controls, radius):
     return float(np.median(radii)) if radii else max(12., math.sqrt(shape[0]*shape[1])/85.)
 
 
+def _p90(values):
+    """Exact linear-interpolated 90th percentile without np.percentile wrapper overhead."""
+    n = len(values)
+    if n == 1:
+        return float(values[0])
+    s = np.sort(values)
+    pos = 0.9*(n-1)
+    lo = int(pos)
+    hi = min(n-1, lo+1)
+    frac = pos-lo
+    return float(s[lo]*(1.0-frac)+s[hi]*frac)
+
+
 def detect_footpaths(image, protected=None, controls=(), radius=None, hsv=None, bgr=None):
     """Return `(dash_mask, corridor_mask, chain_count)` for dashed black footpaths.
 
@@ -90,12 +103,28 @@ def detect_footpaths(image, protected=None, controls=(), radius=None, hsv=None, 
         del hue, saturation
     _, soft_labels, soft_stats, _ = cv2.connectedComponentsWithStats(soft_dark.astype(np.uint8), connectivity=8)
     del soft_dark
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(black.astype(np.uint8), 8)
-    del black
     max_half_w = max(3.2, scale*.095)
     min_len = max(4.0, scale*.12)
     max_len = max(34.0, scale*1.15)
     max_area = int(max_len*(max_half_w*2.5)*1.5)
+    # Every black component is a subset of one soft_dark component; dropping
+    # oversized soft_dark components up front eliminates 80%+ of non-dash ink
+    # before connected-component labelling and per-component geometry checks.
+    soft_spans = np.maximum(soft_stats[:, cv2.CC_STAT_WIDTH], soft_stats[:, cv2.CC_STAT_HEIGHT])
+    soft_bad = (soft_spans > max_len*2.2) | (soft_stats[:, cv2.CC_STAT_AREA] > max_area*4.5)
+    soft_bad[0] = False
+    black &= ~soft_bad[soft_labels]
+    black_u8 = black.astype(np.uint8)
+    del black, soft_bad
+    # One full-sheet distance transform with a 1-px zero border matches per-component
+    # padded distance transforms exactly (distinct 8-connected components are separated
+    # by zero pixels) without 5,000+ per-component pad + distanceTransform calls.
+    global_dist = cv2.distanceTransform(
+        cv2.copyMakeBorder(black_u8, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0),
+        cv2.DIST_L2, cv2.DIST_MASK_PRECISE,
+    )[1:-1, 1:-1]
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(black_u8, 8)
+    del black_u8
     dashes, junctions = [], []
     if count > 1:
         areas = stats[1:, cv2.CC_STAT_AREA]
@@ -107,60 +136,61 @@ def detect_footpaths(image, protected=None, controls=(), radius=None, hsv=None, 
     for index in candidates:
         x, y, cw, ch, area = stats[index]
         sub = labels[y:y+ch, x:x+cw] == index
+        if _p90(global_dist[y:y+ch, x:x+cw][sub]) > max_half_w:
+            continue
         soft_ids = soft_labels[y:y+ch, x:x+cw][sub]
         soft_id = int(soft_ids[0]) if len(soft_ids) else 0
-        if soft_id > 0:
-            soft_span = max(int(soft_stats[soft_id, cv2.CC_STAT_WIDTH]), int(soft_stats[soft_id, cv2.CC_STAT_HEIGHT]))
-            if soft_span > max_len*2.2 or int(soft_stats[soft_id, cv2.CC_STAT_AREA]) > max_area*4.5:
-                continue
-        # Local distance transform on this small candidate box instead of the whole sheet.
-        padded = np.pad(sub.astype(np.uint8), 1)
-        local_dist = cv2.distanceTransform(padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1]
-        if float(np.percentile(local_dist[sub], 90)) > max_half_w:
-            continue
         ys, xs = np.nonzero(sub)
-        points = np.column_stack((xs+x, ys+y)).astype(np.float32)
+        px = (xs+x).astype(np.float32)
+        py = (ys+y).astype(np.float32)
+        points = np.column_stack((px, py))
         rect = cv2.minAreaRect(points)
-        major, minor = max(rect[1])+1.0, min(rect[1])+1.0
+        rw, rh = rect[1]
+        major, minor = (rw+1.0, rh+1.0) if rw >= rh else (rh+1.0, rw+1.0)
         stroke_w = area/max(1.0, major)
         mean_v = float(value[y:y+ch, x:x+cw][sub].mean())
         is_simple = False
         if (min_len <= major <= max_len and area <= max_area
                 and stroke_w <= max_half_w*2.1 and major/max(1.0, minor) >= 1.75):
-            too_long_soft = (soft_id > 0
-                             and max(int(soft_stats[soft_id, cv2.CC_STAT_WIDTH]),
-                                     int(soft_stats[soft_id, cv2.CC_STAT_HEIGHT])) > max_len*1.45)
+            too_long_soft = soft_id > 0 and int(soft_spans[soft_id]) > max_len*1.45
             if not too_long_soft:
-                mean = points.mean(axis=0)
-                centered = points-mean
-                _, eigvecs = np.linalg.eigh((centered.T @ centered)/len(points))
-                axis, perp = eigvecs[:, 1], eigvecs[:, 0]
-                proj, lateral = centered @ axis, centered @ perp
-                if float(np.ptp(lateral)) <= max(stroke_w*2.5, major*.45):
+                mx = float(px.mean()); my = float(py.mean())
+                cx = px-mx; cy = py-my
+                cxx = float(np.dot(cx, cx))
+                cyy = float(np.dot(cy, cy))
+                cxy = float(np.dot(cx, cy))
+                angle = 0.5*math.atan2(2.0*cxy, cxx-cyy)
+                ax, ay = math.cos(angle), math.sin(angle)
+                proj = cx*ax+cy*ay
+                lateral = -cx*ay+cy*ax
+                if float(lateral.max()-lateral.min()) <= max(stroke_w*2.5, major*.45):
                     pmin, pmax = float(proj.min()), float(proj.max())
                     span = pmax-pmin+1.0
                     if span >= min_len:
                         band = max(2.5, span*.28)
-                        low_pts = points[proj <= pmin+band]
-                        high_pts = points[proj >= pmax-band]
-                        p0 = low_pts[np.argmin(proj[proj <= pmin+band])]
-                        p1 = high_pts[np.argmax(proj[proj >= pmax-band])]
+                        low_idx = int(np.argmin(proj))
+                        high_idx = int(np.argmax(proj))
+                        p0 = points[low_idx]
+                        p1 = points[high_idx]
                         m0 = (proj > pmin+band*.5) & (proj <= pmin+band*1.8)
                         m1 = (proj < pmax-band*.5) & (proj >= pmax-band*1.8)
-                        mid0 = points[m0].mean(axis=0) if m0.any() else mean
-                        mid1 = points[m1].mean(axis=0) if m1.any() else mean
-                        u0, u1 = p0-mid0, p1-mid1
-                        n0, n1 = float(np.linalg.norm(u0)), float(np.linalg.norm(u1))
+                        mid0_x, mid0_y = (float(px[m0].mean()), float(py[m0].mean())) if m0.any() else (mx, my)
+                        mid1_x, mid1_y = (float(px[m1].mean()), float(py[m1].mean())) if m1.any() else (mx, my)
+                        u0x, u0y = float(p0[0])-mid0_x, float(p0[1])-mid0_y
+                        u1x, u1y = float(p1[0])-mid1_x, float(p1[1])-mid1_y
+                        n0, n1 = math.hypot(u0x, u0y), math.hypot(u1x, u1y)
                         middle = np.abs(proj-(pmin+pmax)*.5) <= max(1.5, span*.15)
-                        if (n0 > 1e-3 and n1 > 1e-3 and middle.any()
-                                and float(np.ptp(lateral[middle])) <= max(stroke_w*1.8+1.5, max_half_w*2.4)):
-                            dashes.append({'label': index, 'box': (x, y, cw, ch), 'p': (p0, p1),
-                                           'u': (u0/n0, u1/n1), 'length': span, 'width': stroke_w,
-                                           'v': mean_v, 'soft_id': soft_id, 'is_junc': False})
-                            is_simple = True
+                        if (n0 > 1e-3 and n1 > 1e-3 and middle.any()):
+                            lat_m = lateral[middle]
+                            if float(lat_m.max()-lat_m.min()) <= max(stroke_w*1.8+1.5, max_half_w*2.4):
+                                dashes.append({'label': index, 'box': (x, y, cw, ch), 'p': (p0, p1),
+                                               'u': (np.array([u0x/n0, u0y/n0], np.float32), np.array([u1x/n1, u1y/n1], np.float32)),
+                                               'length': span, 'width': stroke_w,
+                                               'v': mean_v, 'soft_id': soft_id, 'is_junc': False})
+                                is_simple = True
         if not is_simple and area >= 15 and max(cw, ch) <= max_len*2.0 and area <= cw*ch*.65:
             # Small thin T/Y/L junction where two or three dashes meet at a fork.
-            skel = thin(padded)
+            skel = thin(np.pad(sub.astype(np.uint8), 1))
             sy, sx = np.nonzero(skel)
             if len(sx) >= 6:
                 deg = cv2.filter2D(skel, cv2.CV_16S, _DEGREE_KERNEL)[sy, sx]
@@ -212,12 +242,14 @@ def detect_footpaths(image, protected=None, controls=(), radius=None, hsv=None, 
             if da['soft_id'] > 0 and da['soft_id'] == db['soft_id']:
                 continue
             pb, ub = db['p'][ej], db['u'][ej]
-            vec = pb-pa
-            distance = float(np.linalg.norm(vec))
+            vx, vy = float(pb[0]-pa[0]), float(pb[1]-pa[1])
+            distance = math.hypot(vx, vy)
             if distance < min_gap or distance > min(max_gap, max(10.0, max(da['length'], db['length'])*2.1)):
                 continue
-            direction = vec/distance
-            c1, c2, c3 = float(np.dot(ua, direction)), float(np.dot(ub, -direction)), float(np.dot(ua, -ub))
+            dx, dy = vx/distance, vy/distance
+            c1 = float(ua[0])*dx+float(ua[1])*dy
+            c2 = -(float(ub[0])*dx+float(ub[1])*dy)
+            c3 = -(float(ua[0])*float(ub[0])+float(ua[1])*float(ub[1]))
             if c1 < .65 or c2 < .65 or c3 < .50:
                 continue
             if max(da['width'], db['width'])/max(.5, min(da['width'], db['width'])) > 2.2:
@@ -225,17 +257,20 @@ def detect_footpaths(image, protected=None, controls=(), radius=None, hsv=None, 
             if not da['is_junc'] and not db['is_junc']:
                 if max(da['length'], db['length'])/max(1.0, min(da['length'], db['length'])) > 2.8:
                     continue
-            ts = np.linspace(.3, .7, max(3, int(math.ceil(distance))))
-            gx = np.clip(np.rint(pa[0]+vec[0]*ts).astype(int), 0, width-1)
-            gy = np.clip(np.rint(pa[1]+vec[1]*ts).astype(int), 0, height-1)
+            n_ts = max(3, int(math.ceil(distance)))
+            ts = np.linspace(.3, .7, n_ts)
+            gx = np.clip(np.rint(float(pa[0])+vx*ts).astype(int), 0, width-1)
+            gy = np.clip(np.rint(float(pa[1])+vy*ts).astype(int), 0, height-1)
             if np.any(protected[gy, gx] > 0):
                 continue
             # A genuine dash gap is bright unprinted ground matching the flanks.
-            mx, my = (pa[0]+pb[0])*.5, (pa[1]+pb[1])*.5
-            nx, ny = -direction[1], direction[0]
+            mx, my = (float(pa[0])+float(pb[0]))*.5, (float(pa[1])+float(pb[1]))*.5
+            nx, ny = -dy, dx
             flank = max(3.0, (da['width']+db['width'])*.6+1.5)
-            lx, ly = int(np.clip(round(mx+nx*flank), 0, width-1)), int(np.clip(round(my+ny*flank), 0, height-1))
-            rx, ry = int(np.clip(round(mx-nx*flank), 0, width-1)), int(np.clip(round(my-ny*flank), 0, height-1))
+            lx = min(width-1, max(0, round(mx+nx*flank)))
+            ly = min(height-1, max(0, round(my+ny*flank)))
+            rx = min(width-1, max(0, round(mx-nx*flank)))
+            ry = min(height-1, max(0, round(my-ny*flank)))
             gap_v = float(np.median(value[gy, gx]))
             flank_min = min(float(value[ly, lx]), float(value[ry, rx]))
             if gap_v < 180 or gap_v-max(da['v'], db['v']) < 60 or flank_min-gap_v > 18:

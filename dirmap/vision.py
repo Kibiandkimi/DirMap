@@ -8,6 +8,7 @@ remain visible for review. Source pixels are never overwritten.
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import zipfile
 
 import cv2
 import numpy as np
@@ -28,6 +29,7 @@ from .earth_banks import detect_earth_banks
 from .footpaths import detect_footpaths, solid_area, solid_roofs
 from .legend import neutral as neutralise_sheet
 from .undergrowth import detect_undergrowth
+from . import native
 from . import photo_sheet
 
 
@@ -36,8 +38,11 @@ def read_image(path, target_size=None):
 
 
 def colour_masks(image, printed_course=False):
-    b, g, r = (channel.astype(np.int16) for channel in cv2.split(image))
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    fast = native.colour_masks(image, hsv, printed_course=printed_course)
+    if fast is not None:
+        return fast
+    b, g, r = (channel.astype(np.int16) for channel in cv2.split(image))
     h, s, v = cv2.split(hsv)
     purple = ((r-g > 22) & (b-g > 18) & (r > 85) & (b > 75)).astype(np.uint8)*255
     if printed_course:
@@ -468,6 +473,17 @@ def overprinted_course_ink(image):
     return ((r-g > 60) & (b-g > 40) & (r > 85) & (b > 75) & darker).astype(np.uint8)*255
 
 
+def _hough_and_distance(mask):
+    smoothed = cv2.GaussianBlur(mask, (3, 3), 0.8)
+    distance = cv2.distanceTransform(255-mask, cv2.DIST_L2, 3)
+    min_radius = 8
+    max_radius = max(min_radius+2, min(120, round(min(mask.shape)*.24)))
+    circles = cv2.HoughCircles(smoothed, cv2.HOUGH_GRADIENT, dp=1,
+                               minDist=8, param1=80, param2=13,
+                               minRadius=min_radius, maxRadius=max_radius)
+    return distance, circles, min_radius
+
+
 def detect_controls(purple, image=None):
     """Course circles in the course ink mask.
 
@@ -481,38 +497,55 @@ def detect_controls(purple, image=None):
     interpolation = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
     mask = cv2.resize(purple, None, fx=scale, fy=scale, interpolation=interpolation)
     mask = (mask > 75).astype(np.uint8)*255
-    candidates = ring_candidates(mask, scale)
     if image is not None:
         small = cv2.resize(image, mask.shape[::-1], interpolation=interpolation)
-        mask |= overprinted_course_ink(small)
-        occluded = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 2] < 110
+        if _stage_workers() > 1:
+            def _prepare_pass2():
+                m2 = mask | overprinted_course_ink(small)
+                occ = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 2] < 110
+                return m2, occ, _hough_and_distance(m2)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                p2_future = pool.submit(_prepare_pass2)
+                candidates = ring_candidates(mask, scale)
+                mask2, occluded, precomp2 = p2_future.result()
+        else:
+            candidates = ring_candidates(mask, scale)
+            mask2 = mask | overprinted_course_ink(small)
+            occluded = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 2] < 110
+            precomp2 = None
         # Cartographers cut circles to leave important ground detail visible.
         # Only look for these incomplete rings at a size established by at
         # least three independent, complete circles on this sheet.
         radius = repeated_ring_radius(distinct_rings(candidates))
-        candidates += ring_candidates(mask, scale, occluded, known=candidates, gap_radius=radius)
+        candidates += ring_candidates(mask2, scale, occluded, known=candidates, gap_radius=radius, precomputed=precomp2)
+    else:
+        candidates = ring_candidates(mask, scale)
     return accept_rings(candidates, purple)
 
 
-def ring_candidates(mask, scale, occluded=None, known=(), gap_radius=None):
-    smoothed = cv2.GaussianBlur(mask, (3, 3), 0.8)
-    distance = cv2.distanceTransform(255-mask, cv2.DIST_L2, 3)
-    # A collage's white margin and photo panels do not set the printed
-    # circle size. Search a range of observable stroke scales instead of
-    # assuming every control occupies a fixed fraction of the whole sheet.
-    min_radius = 8
-    max_radius = max(min_radius+2, min(120, round(min(mask.shape)*.24)))
-    circles = cv2.HoughCircles(smoothed, cv2.HOUGH_GRADIENT, dp=1,
-                              minDist=8, param1=80, param2=13,
-                              minRadius=min_radius, maxRadius=max_radius)
+def ring_candidates(mask, scale, occluded=None, known=(), gap_radius=None, precomputed=None):
+    if precomputed is not None:
+        distance, circles, min_radius = precomputed
+    else:
+        distance, circles, min_radius = _hough_and_distance(mask)
     if circles is None:
         return []
+    support = mask > 0 if occluded is None else (mask > 0) | occluded
+    seen = np.array([c['pixel'] for c in known], dtype=float).reshape(-1, 2)*scale
+    native_out = native.refine_rings(mask, distance, support, occluded, circles[0], seen, scale, min_radius, gap_radius)
+    if native_out is not None:
+        valid_flags, ring_data = native_out
+        candidates = []
+        for idx in np.flatnonzero(valid_flags):
+            px, py, rad_px, cov, rdens = ring_data[idx]
+            candidates.append({'pixel': [float(px), float(py)],
+                               'radiusPx': float(rad_px), 'confidence': round(float(cov), 3),
+                               'ringDensity': round(float(rdens), 3),
+                               'state': 'candidate', 'labelSource': 'unread', 'label': ''})
+        return candidates
     candidates = []
     theta = np.linspace(0, 2*np.pi, 120, endpoint=False)
     cos_t, sin_t = np.cos(theta), np.sin(theta)
-    # Where dark lines may hide the ring, they may also carry it.
-    support = mask > 0 if occluded is None else (mask > 0) | occluded
-    seen = np.array([c['pixel'] for c in known]).reshape(-1, 2)*scale
     h_mask, w_mask = mask.shape
     rough_offsets = np.array([-3., 0., 3.])[:, None]
     for x, y, radius in circles[0]:
@@ -744,15 +777,23 @@ def cells_on_the_map(image, photos, controls):
     radii = [c['radiusPx'] for c in controls]
     if len(radii) < 3:
         return []
-    radius, mistaken = float(np.median(radii)), []
-    for photo in photos:
-        if not photo.get('layoutRecovered'):
-            continue
+    radius = float(np.median(radii))
+    recovered = [photo for photo in photos if photo.get('layoutRecovered')]
+    if not recovered:
+        return []
+
+    def _has_ring(photo):
         x0, y0, x1, y1 = photo['pixelBox']
         crop = image[max(0, y0):y1, max(0, x0):x1]
-        if any(.88*radius <= ring['radiusPx'] <= 1.12*radius for ring in detect_controls(colour_masks(crop)['course_ink'], crop)):
-            mistaken.append(photo)
-    return mistaken
+        return any(.88*radius <= ring['radiusPx'] <= 1.12*radius
+                   for ring in detect_controls(colour_masks(crop)['course_ink'], crop))
+
+    workers = _stage_workers()
+    if workers > 1 and len(recovered) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(recovered))) as pool:
+            flags = list(pool.map(_has_ring, recovered))
+        return [photo for photo, flag in zip(recovered, flags) if flag]
+    return [photo for photo in recovered if _has_ring(photo)]
 
 
 def _stage_workers():
@@ -762,10 +803,10 @@ def _stage_workers():
         return 1
     raw = os.environ.get('DIRMAP_THREADS')
     try:
-        workers = int(raw) if raw else min(6, cpus)
+        workers = int(raw) if raw else min(12, cpus)
     except ValueError:
-        workers = min(6, cpus)
-    return max(1, min(6, workers))
+        workers = min(12, cpus)
+    return max(1, min(12, workers))
 
 
 def analyze(image, labeler=None, *, photo_mode=None):
@@ -838,31 +879,6 @@ def analyze(image, labeler=None, *, photo_mode=None):
     elif len(photos) >= 3:
         controls, outside = rings_on_map(image, controls)
     classify_course_symbols(masks['course_ink'], controls)
-    ocr = labeler(masks['purple'], controls, masks['course_text'], masks['course_shades']) if labeler else None
-    if labeler and not printed_mode:
-        label_photos(original, photos, controls)
-        readmitted = numbered_rings(outside, controls, photos, masks, labeler) if outside else []
-        if readmitted:
-            # Symbols found on their own, such as a lone start triangle, stay last.
-            lone = [c for c in controls if c['id'].startswith('start')]
-            rings = [c for c in controls if not c['id'].startswith('start')]+readmitted
-            controls = sorted(rings, key=lambda c: (c['pixel'][1], c['pixel'][0]))+lone
-            if isinstance(ocr, dict) and 'recognized' in ocr:
-                ocr['recognized'] += len(readmitted)
-        # The numbers on the map and on the cards are one list read twice:
-        # a target whose card is missing names the card still to be found.
-        numbers = {c['label'] for c in controls if c.get('role') == 'control' and c.get('labelSource') != 'unread'}
-        cardless = numbers-{photo.get('label') for photo in photos}
-        if cardless and all(label.isdigit() for label in numbers):
-            found = len(photos)
-            photos = numbered_panels(original, photos, controls, cardless)
-            if len(photos) != found:
-                label_photos(original, [photo for photo in photos[found:] if not photo.get('label')], controls)
-                del masks
-                image = cartographic_image(original, photos)
-                masks = colour_masks(image)
-        label_last_photo(photos, controls)
-    link_photos(photos, controls)
     stage_workers = _stage_workers()
     if printed_mode and map_body_mask is not None:
         # Keep crumpled margins, North arrows and control-description tables
@@ -878,22 +894,90 @@ def analyze(image, labeler=None, *, photo_mode=None):
         map_image = None
         map_masks = None
 
-    def _run_features():
-        if map_image is not None:
-            return registration_features(map_image, controls, map_masks)
-        return registration_features(image, controls, masks)
-
-    def _run_contours():
-        return extract_contours(map_image if map_image is not None else image, controls)
-
+    # Overlap registration features, contours, and paved boundaries with Tesseract OCR
+    # (which runs in external processes with zero GIL). If late cardless panel recovery
+    # adds a photo card, those futures are re-run against the updated image/masks.
+    ocr_snapshot_controls = [{'pixel': list(c['pixel']), 'radiusPx': c['radiusPx'], 'role': c.get('role', 'control')}
+                             for c in controls]
+    prev_cv_threads = cv2.getNumThreads()
+    if stage_workers > 1 and prev_cv_threads > 2:
+        cv2.setNumThreads(2)
     pool = ThreadPoolExecutor(max_workers=stage_workers) if stage_workers > 1 else None
     try:
-        features_future = pool.submit(_run_features) if pool is not None else None
-        contours_future = pool.submit(_run_contours) if pool is not None else None
+        def _submit_early(cur_image, cur_masks, cur_map_image, cur_map_masks, cur_controls):
+            if pool is None:
+                return None, None, None
+            feat_f = pool.submit(registration_features,
+                                 cur_map_image if cur_map_image is not None else cur_image,
+                                 cur_controls,
+                                 cur_map_masks if cur_map_masks is not None else cur_masks)
+            cnt_f = pool.submit(extract_contours, cur_map_image if cur_map_image is not None else cur_image, cur_controls)
+            pav_f = pool.submit(paved_boundaries, cur_image, cur_masks, cur_controls)
+            return feat_f, cnt_f, pav_f
 
-        annotations = annotation_mask(masks['purple'], controls, masks['course_text'])
-        restrictions = purple_restrictions(masks['purple'], controls, annotations)
-        recovered, hidden, continued_barriers = restore(image, masks['purple'], annotations, restrictions, masks['black'], controls)
+        features_future, contours_future, paved_future = _submit_early(
+            image, masks, map_image, map_masks, ocr_snapshot_controls)
+
+        ocr = labeler(masks['purple'], controls, masks['course_text'], masks['course_shades']) if labeler else None
+        early_invalidated = False
+        # Overlap photo-card Tesseract OCR with overprint restoration on multi-core workers.
+        # If late ring readmission or cardless panel recovery changes controls/photos,
+        # overprint restoration is re-run cleanly against the updated state.
+        photo_label_future = None
+        speculative_overprint = False
+        if labeler and not printed_mode and photos and pool is not None:
+            controls_snapshot = [dict(c) for c in controls]
+            photo_label_future = pool.submit(label_photos, original, photos, controls_snapshot)
+            annotations = annotation_mask(masks['purple'], controls, masks['course_text'])
+            restrictions = purple_restrictions(masks['purple'], controls, annotations)
+            recovered, hidden, continued_barriers = restore(image, masks['purple'], annotations, restrictions, masks['black'], controls)
+            speculative_overprint = True
+        if labeler and not printed_mode:
+            if photo_label_future is not None:
+                photo_label_future.result()
+            else:
+                label_photos(original, photos, controls)
+            readmitted = numbered_rings(outside, controls, photos, masks, labeler) if outside else []
+            if readmitted:
+                # Symbols found on their own, such as a lone start triangle, stay last.
+                lone = [c for c in controls if c['id'].startswith('start')]
+                rings = [c for c in controls if not c['id'].startswith('start')]+readmitted
+                controls = sorted(rings, key=lambda c: (c['pixel'][1], c['pixel'][0]))+lone
+                if isinstance(ocr, dict) and 'recognized' in ocr:
+                    ocr['recognized'] += len(readmitted)
+                early_invalidated = True
+            # The numbers on the map and on the cards are one list read twice:
+            # a target whose card is missing names the card still to be found.
+            numbers = {c['label'] for c in controls if c.get('role') == 'control' and c.get('labelSource') != 'unread'}
+            cardless = numbers-{photo.get('label') for photo in photos}
+            if cardless and all(label.isdigit() for label in numbers):
+                found = len(photos)
+                photos = numbered_panels(original, photos, controls, cardless)
+                if len(photos) != found:
+                    label_photos(original, [photo for photo in photos[found:] if not photo.get('label')], controls)
+                    del masks
+                    image = cartographic_image(original, photos)
+                    masks = colour_masks(image)
+                    early_invalidated = True
+            label_last_photo(photos, controls)
+        link_photos(photos, controls)
+
+        if early_invalidated and pool is not None:
+            features_future, contours_future, paved_future = _submit_early(
+                image, masks, map_image, map_masks, controls)
+
+        def _run_features():
+            if map_image is not None:
+                return registration_features(map_image, controls, map_masks)
+            return registration_features(image, controls, masks)
+
+        def _run_contours():
+            return extract_contours(map_image if map_image is not None else image, controls)
+
+        if not speculative_overprint or early_invalidated:
+            annotations = annotation_mask(masks['purple'], controls, masks['course_text'])
+            restrictions = purple_restrictions(masks['purple'], controls, annotations)
+            recovered, hidden, continued_barriers = restore(image, masks['purple'], annotations, restrictions, masks['black'], controls)
         terrain_masks = colour_masks(recovered, printed_course=printed_mode)
         for kind in ('purple', 'course_ink', 'course_text', 'course_shades'):
             del terrain_masks[kind]  # course ink was separated above
@@ -906,23 +990,21 @@ def analyze(image, labeler=None, *, photo_mode=None):
             continued_barriers[outside_body] = 0
 
         # Wave 2: independent full-image detectors run concurrently on multi-core workers.
-        def _run_undergrowth_and_banks():
-            neutral_rec = neutralise_sheet(recovered)
-            ug = detect_undergrowth(neutral_rec)
-            eb, eb_cnt = detect_earth_banks(neutral_rec, controls)
-            del neutral_rec
-            return ug, eb, eb_cnt
-
+        terrain_masks['water'] |= cv2.bitwise_and(masks['water'], cv2.bitwise_not(hidden))
         if pool is not None:
+            water_future = pool.submit(water_obstacles, terrain_masks['water'])
             lower_future = pool.submit(lower_level_hatching, recovered, controls)
-            paved_future = pool.submit(paved_boundaries, image, masks, controls)
-            ug_eb_future = pool.submit(_run_undergrowth_and_banks)
+            neutral_rec = neutralise_sheet(recovered)
+            ug_future = pool.submit(detect_undergrowth, neutral_rec)
+            eb_future = pool.submit(detect_earth_banks, neutral_rec, controls)
             lower_stripes, lower_area, lower_features = lower_future.result()
             boundaries = paved_future.result()
         else:
+            water_future = None
             lower_stripes, lower_area, lower_features = lower_level_hatching(recovered, controls)
             boundaries = paved_boundaries(image, masks, controls)
-            ug_eb_future = None
+            neutral_rec = None
+            ug_future = eb_future = None
 
         # Collect features before `masks['building']` is modified for lower-level traversal.
         features = features_future.result() if features_future is not None else _run_features()
@@ -933,9 +1015,12 @@ def analyze(image, labeler=None, *, photo_mode=None):
         if lower_stripes.any():
             masks['building'][lower_stripes > 0] = 0
             terrain_masks['building'][lower_stripes > 0] = 0
+        # Launch roof boundary continuation only after lower-level stripes have been
+        # cleared from `masks['building']` so there is no read/write data race.
+        roofs_future = pool.submit(continue_roof_boundaries, image, hidden, masks['building'], controls) if pool is not None else None
         # Preserve observed obstacle pixels, while restoring the hidden portions
         # of water/roofs/walls rather than turning purple ink into free ground.
-        for kind in ('water', 'building', 'dark_green', 'olive', 'black'):
+        for kind in ('building', 'dark_green', 'olive', 'black'):
             terrain_masks[kind] |= cv2.bitwise_and(masks[kind], cv2.bitwise_not(hidden))
         terrain_masks['black'] |= continued_barriers
         boundaries[continued_barriers > 0] = 0
@@ -943,13 +1028,12 @@ def analyze(image, labeler=None, *, photo_mode=None):
         del continued_barriers
         for kind in ('dark_green', 'black', 'olive'):
             terrain_masks[kind][boundaries > 0] = 0
-        water_future = pool.submit(water_obstacles, terrain_masks['water']) if pool is not None else None
-        roofs_future = pool.submit(continue_roof_boundaries, image, hidden, masks['building'], controls) if pool is not None else None
         # Brown elevation strokes do not cut traversable paths through a private
         # green fill. Restore the olive underneath narrow brown interruptions;
         # white/yellow roads and their light edges remain observed free ground.
-        contour_h, contour_s, contour_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
-        brown_stroke = (contour_h >= 4) & (contour_h <= 25) & (contour_s >= 75) & (contour_v >= 75) & (contour_v < 216)
+        # Compute HSV of recovered once and reuse across olive, roof-edge, dark-ink, footpath, and paving stages.
+        rec_h, rec_s, rec_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
+        brown_stroke = (rec_h >= 4) & (rec_h <= 25) & (rec_s >= 75) & (rec_v >= 75) & (rec_v < 216)
         radius = float(np.median([c['radiusPx'] for c in controls])) if controls else 15.
         stroke_width = max(5, min(9, int(round(radius*.15)) | 1))
         filled_olive = cv2.morphologyEx(terrain_masks['olive'], cv2.MORPH_CLOSE, np.ones((stroke_width, stroke_width), np.uint8))
@@ -967,10 +1051,7 @@ def analyze(image, labeler=None, *, photo_mode=None):
         passable_green = (terrain_masks['green'] > 0) & (terrain_masks['dark_green'] == 0) & (terrain_masks['olive'] == 0)
         near_green = cv2.dilate(passable_green.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
         terrain_masks['olive'][(terrain_masks['olive'] > 0) & ~near_real_olive & near_brown & near_green] = 0
-        # These full-sheet scratch arrays are not needed by later stages.
-        # Releasing them here keeps a large first-time upload from retaining
-        # every earlier HSV channel and float mask through contour extraction.
-        del (contour_h, contour_s, contour_v, brown_stroke, filled_olive, olive_support,
+        del (brown_stroke, filled_olive, olive_support,
              olive_core, near_real_olive, thin_brown, near_brown, passable_green, near_green)
         # Do not fill an entire external contour: it may contain a courtyard,
         # portico, garden, or an opening through a U-shaped building. Roof fill
@@ -991,8 +1072,7 @@ def analyze(image, labeler=None, *, photo_mode=None):
         # A black roof outline blended with yellow paving is dark brown in the
         # scan, not neutral black. Retain that one-pixel boundary where a solid
         # roof supports it, without filling bright gates or light-grey porticos.
-        terrain_h, terrain_s, terrain_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
-        roof_edge = ((terrain_v < 165) & (terrain_s < 150)
+        roof_edge = ((rec_v < 165) & (rec_s < 150)
                      & (cv2.dilate(buildings, np.ones((3, 3), np.uint8)) > 0) & (lower_stripes == 0))
         buildings[roof_edge] = 255
         lower_hatching_pixels = int(np.count_nonzero(lower_stripes))
@@ -1001,11 +1081,11 @@ def analyze(image, labeler=None, *, photo_mode=None):
         # traversable holes in black symbols and walls printed over green.
         # This only adds terrain obstacles; geographic feature matching above
         # keeps its separate roof/landmark interpretation.
-        dark_ink = (terrain_v < 70) & (boundaries == 0)
+        dark_ink = (rec_v < 70) & (boundaries == 0)
         recovered_dark_ink = int(np.count_nonzero(dark_ink & (terrain_masks['black'] == 0)))
         terrain_masks['black'][dark_ink] = 255
         paved_boundary_pixels = int(np.count_nonzero(boundaries))
-        del terrain_h, terrain_s, terrain_v, dark_ink, boundaries
+        del dark_ink, boundaries
         water_regions = water_future.result() if water_future is not None else water_obstacles(terrain_masks['water'])
         # Before anything reads these masks: a guide removed from the water must
         # not leave a passage through the roof or forbidden fill it crossed. The
@@ -1049,11 +1129,11 @@ def analyze(image, labeler=None, *, photo_mode=None):
         terrain_masks['black'][canopy_edges > 0] = 0
         photo_mask = photograph_mask(image.shape, photos) > 0
         hard[photo_mask] = 255
-        surface_h, surface_s, surface_v = cv2.split(cv2.cvtColor(recovered, cv2.COLOR_BGR2HSV))
-        footpath_protected = (solid_roofs(buildings, surface_v) | (water_regions > 0)
+        footpath_protected = (solid_roofs(buildings, rec_v) | (water_regions > 0)
                               | solid_area(terrain_masks['dark_green'], 3) | solid_area(terrain_masks['olive'], 3)
                               | (restrictions > 0) | (unknown_ink > 0) | photo_mask | (stairs > 0)).astype(np.uint8)*255
-        footpath_dashes, footpath_corridor, footpath_count = detect_footpaths(recovered, footpath_protected, controls)
+        footpath_dashes, footpath_corridor, footpath_count = detect_footpaths(
+            recovered, footpath_protected, controls, hsv=(rec_h, rec_s, rec_v))
         footpath_open = (cv2.dilate(footpath_dashes, np.ones((3, 3), np.uint8)) > 0) & (footpath_protected == 0)
         hard[footpath_open] = 0
         buildings[footpath_open] = 0
@@ -1063,10 +1143,15 @@ def analyze(image, labeler=None, *, photo_mode=None):
         footpath_corridor[hard > 0] = 0
         footpath_pixels = int(np.count_nonzero(footpath_corridor))
         del footpath_protected, footpath_dashes, footpath_open
-        if ug_eb_future is not None:
-            undergrowth, earth_banks, earth_bank_count = ug_eb_future.result()
+        if ug_future is not None:
+            undergrowth = ug_future.result()
+            earth_banks, earth_bank_count = eb_future.result()
+            del neutral_rec
         else:
-            undergrowth, earth_banks, earth_bank_count = _run_undergrowth_and_banks()
+            neutral_rec = neutralise_sheet(recovered)
+            undergrowth = detect_undergrowth(neutral_rec)
+            earth_banks, earth_bank_count = detect_earth_banks(neutral_rec, controls)
+            del neutral_rec
         undergrowth[photo_mask | (hard > 0)] = 0
         undergrowth_pixels = int(np.count_nonzero(undergrowth))
         earth_banks[photo_mask | (hard > 0)] = 0
@@ -1079,14 +1164,16 @@ def analyze(image, labeler=None, *, photo_mode=None):
         costs[stairs > 0] = 1.7
         costs[footpath_corridor > 0] = 1.0
         costs[hard > 0] = 0
-        paving = (surface_h <= 30) & (surface_s >= 12) & (surface_s <= 110) & (surface_v >= 205) & (costs > 0)
-        open_ground = (surface_v >= 205) & ((surface_h < 32) | (surface_s < 55)) & (costs > 0)
-        del surface_h, surface_s, surface_v, recovered
+        paving = (rec_h <= 30) & (rec_s >= 12) & (rec_s <= 110) & (rec_v >= 205) & (costs > 0)
+        open_ground = (rec_v >= 205) & ((rec_h < 32) | (rec_s < 55)) & (costs > 0)
+        del rec_h, rec_s, rec_v, recovered
         contours = contours_future.result() if contours_future is not None else _run_contours()
         del map_image
     finally:
         if pool is not None:
             pool.shutdown(wait=True)
+        if prev_cv_threads != cv2.getNumThreads():
+            cv2.setNumThreads(prev_cv_threads)
     del image
     result = {'width': width, 'height': height, 'controls': controls, 'features': features, 'sheetPhotos': photos,
             'contours': contours,
@@ -1140,11 +1227,33 @@ def analyze(image, labeler=None, *, photo_mode=None):
 def save_analysis(result, directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(directory/'blocked.png'), result['blocked'])
-    np.savez_compressed(directory/'terrain.npz', costs=result['costs'], **result.get('semantics', {}))
-    overlay = np.zeros((result['height'], result['width'], 4), np.uint8)
-    overlay[result['blocked'] > 0] = [67, 66, 221, 125]
-    cv2.imwrite(str(directory/'terrain.png'), overlay)
+    png_opts = [cv2.IMWRITE_PNG_COMPRESSION, 3]
+
+    def _write_blocked():
+        cv2.imwrite(str(directory/'blocked.png'), result['blocked'], png_opts)
+
+    def _write_terrain_png():
+        overlay = np.zeros((result['height'], result['width'], 4), np.uint8)
+        overlay[result['blocked'] > 0] = [67, 66, 221, 125]
+        cv2.imwrite(str(directory/'terrain.png'), overlay, png_opts)
+
+    def _write_terrain_npz():
+        arrays = {'costs': result['costs'], **result.get('semantics', {})}
+        with zipfile.ZipFile(directory/'terrain.npz', 'w', compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=1, allowZip64=True) as archive:
+            for name, array in arrays.items():
+                with archive.open(name+'.npy', 'w', force_zip64=True) as entry:
+                    np.lib.format.write_array(entry, np.asanyarray(array), allow_pickle=False)
+
+    if _stage_workers() > 1:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(_write_blocked), pool.submit(_write_terrain_png), pool.submit(_write_terrain_npz)]
+            for fut in futs:
+                fut.result()
+    else:
+        _write_blocked()
+        _write_terrain_png()
+        _write_terrain_npz()
 
 
 def preview(path, output, max_side=1200):

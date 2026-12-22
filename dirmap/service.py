@@ -1,9 +1,11 @@
 """Long-running image/graph work, versioned results, and course planning."""
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from functools import lru_cache
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import threading
@@ -25,7 +27,7 @@ from .schedule import apply_schedule
 from .team_planning import recommend_teams
 from .ocr import label_controls
 from .registration import auto_register, extend_transfer_boundary, manual_register, recover_boundary_buildings, register_to_map, warp_overlay
-from . import store, graph_cache, comparisons, layers, sites, elevation, elevation_routing, travel, legend as legend_rules
+from . import store, graph_cache, comparisons, layers, sites, elevation, elevation_routing, travel, legend as legend_rules, native
 from .protocol import ROUTING_SCHEMA
 from .images import read_map_image, _working_to_source
 from . import photo_sheet
@@ -306,12 +308,19 @@ def refresh_terrain(asset_id, expected_version=None, progress=lambda p, m: None,
         directory = Path(temporary)
         save_analysis(result, directory)
         save_photos(image, result['sheetPhotos'], directory)
-        state['extent'] = warp_overlay(image, Registration.from_dict(state['registration']), directory/'overlay.png', frame=Frame.of(state))
+        reg_obj = Registration.from_dict(state['registration'])
+        terrain = cv2.imread(str(directory/'terrain.png'), cv2.IMREAD_UNCHANGED)
+        if native.worker_threads(2) > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ov_fut = pool.submit(warp_overlay, image, reg_obj, directory/'overlay.png', frame=Frame.of(state))
+                tw_fut = pool.submit(warp_overlay, terrain, reg_obj, directory/'terrain-warp.png', frame=Frame.of(state), max_side=1200, nearest=True)
+                state['extent'] = ov_fut.result()
+                tw_fut.result()
+        else:
+            state['extent'] = warp_overlay(image, reg_obj, directory/'overlay.png', frame=Frame.of(state))
+            warp_overlay(terrain, reg_obj, directory/'terrain-warp.png', frame=Frame.of(state), max_side=1200, nearest=True)
         state['overlayScope'] = 'full-sheet'
         progress(65, '生成更新后的障碍图')
-        terrain = cv2.imread(str(directory/'terrain.png'), cv2.IMREAD_UNCHANGED)
-        warp_overlay(terrain, Registration.from_dict(state['registration']), directory/'terrain-warp.png', frame=Frame.of(state),
-                     max_side=1200, nearest=True)
         for key in ('forbiddenPixelFraction', 'restoredCourseInkPixels', 'continuedBarrierPixels',
                     'continuedRoofPixels', 'staircaseCandidates', 'stairTreadPixels', 'pavedBoundaryPixels', 'lowerLevelHatchingPixels',
                     'pointSymbolCandidates', 'pointSymbolPixels', 'recoveredDarkInkPixels',
@@ -397,18 +406,46 @@ def _geographic_registration(image, result, reference, places):
         return accepted(reg, quality)
 
     established = []
-    try:
+
+    def _run_auto():
         reg, quality = auto_register(result['features'], reference, result['width'], result['height'])
         if result['controls'] and not reg.forward([c['pixel'] for c in result['controls']])[1].all():
             reg, quality = recover_boundary_buildings(cartography, reg, quality, reference)
-        established.append((reg, quality))
-    except ValueError as exc:
-        failures.append(str(exc))
-    try:
+        return reg, quality
+
+    def _run_road():
         reg, quality = road_network_register(cartography, reference, exposure_image=image)
-        established.append(recover_boundary_buildings(cartography, reg, quality, reference))
-    except ValueError as exc:
-        failures.append(str(exc))
+        return recover_boundary_buildings(cartography, reg, quality, reference)
+
+    parent_memo = getattr(global_registration._LOCAL, 'memo', None)
+
+    def _run_evidence():
+        prev = getattr(global_registration._LOCAL, 'memo', None)
+        global_registration._LOCAL.memo = parent_memo
+        try:
+            global_registration.sheet_evidence(image, cartography, result)
+        except Exception:
+            pass
+        finally:
+            global_registration._LOCAL.memo = prev
+
+    if (os.cpu_count() or 2) > 2 and native.worker_threads(4) > 1:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            auto_fut = pool.submit(_run_auto)
+            road_fut = pool.submit(_run_road)
+            ev_fut = pool.submit(_run_evidence)
+            for fut in (auto_fut, road_fut):
+                try:
+                    established.append(fut.result())
+                except ValueError as exc:
+                    failures.append(str(exc))
+            ev_fut.result()
+    else:
+        for fn in (_run_auto, _run_road):
+            try:
+                established.append(fn())
+            except ValueError as exc:
+                failures.append(str(exc))
     try:
         reg, quality = global_registration.register(
             image, cartography, result, reference, established=established, prepared_hints=hints,
@@ -482,34 +519,56 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
     if image_info.get('orientationConfirmed'):
         result['orientationConfirmed'] = True
     result['sheetPhotos'] = reconcile_photos(result['sheetPhotos'], previous.get('sheetPhotos', []) if keep else [], result['controls'])
-    save_analysis(result, directory)
-    # Matching needs only the source image and observed features. These
-    # full-resolution terrain arrays are already saved in this immutable
-    # generation; keeping them through global search needlessly doubles
-    # the peak memory of a first-time large-map import.
-    for key in ('masks', 'blocked', 'costs', 'semantics'):
-        result.pop(key, None)
-    save_photos(image, result['sheetPhotos'], directory)
-    if (image_info['resized'] or image_info['exifOrientation'] != 1
-            or image_info.get('autoRotationDeg') or image_info.get('photoEnhanced')
-            or image_info.get('sourceFormat')):
-        cv2.imwrite(str(directory/'working.jpg'), image, [cv2.IMWRITE_JPEG_QUALITY, 94])
-    progress(35, f'匹配{site["name"]}参照与同一场地的其他原图')
-    reg, quality = None, None
-    failures, places = [], []
-    # Local metres of a kept fit stay in the frame they were measured in.
+    need_working_jpg = bool(image_info['resized'] or image_info['exifOrientation'] != 1
+                            or image_info.get('autoRotationDeg') or image_info.get('photoEnhanced')
+                            or image_info.get('sourceFormat'))
+    # Matching needs only the source image and observed features. Pop full-resolution
+    # terrain arrays off `result`; on multi-core nodes write them concurrently while
+    # geographic registration runs, whereas on 2-core low-RAM VMs flush first.
+    save_payload = {
+        'height': result['height'], 'width': result['width'],
+        'blocked': result.pop('blocked'), 'costs': result.pop('costs'),
+        'semantics': result.pop('semantics'),
+    }
+    result.pop('masks', None)
+    photos_snapshot = copy.deepcopy(result['sheetPhotos'])
+
+    def _flush_analysis_io():
+        save_analysis(save_payload, directory)
+        save_payload.clear()
+        save_photos(image, photos_snapshot, directory)
+        if need_working_jpg:
+            cv2.imwrite(str(directory/'working.jpg'), image, [cv2.IMWRITE_JPEG_QUALITY, 94])
+
     frame = Frame.of(previous) if keep and previous.get('registration') else sites.frame(site)
     keep_registration = (keep and previous.get('registration') and
         (preserve_registration or (previous.get('quality') or {}).get('method') == 'reviewed_landmarks_mesh'
          or (previous.get('quality') or {}).get('method', '').startswith('manual')
          or (previous.get('quality') or {}).get('chosenPlace')))
-    if keep_registration:
-        reg, quality = Registration.from_dict(previous['registration']), copy.deepcopy(previous['quality'])
+    io_pool = None
+    io_future = None
+    if not keep_registration and native.worker_threads(4) > 1 and (os.cpu_count() or 2) > 2:
+        io_pool = ThreadPoolExecutor(max_workers=1)
+        io_future = io_pool.submit(_flush_analysis_io)
     else:
-        try:
-            reg, quality, failures = geographic_registration(image, result, sites.reference(site['id'], frame), places)
-        except ValueError as exc:
-            failures.append(str(exc))
+        _flush_analysis_io()
+    reg, quality = None, None
+    failures, places = [], []
+    # Local metres of a kept fit stay in the frame they were measured in.
+    try:
+        progress(35, f'匹配{site["name"]}参照与同一场地的其他原图')
+        if keep_registration:
+            reg, quality = Registration.from_dict(previous['registration']), copy.deepcopy(previous['quality'])
+        else:
+            try:
+                reg, quality, failures = geographic_registration(image, result, sites.reference(site['id'], frame), places)
+            except ValueError as exc:
+                failures.append(str(exc))
+    finally:
+        if io_future is not None:
+            io_future.result()
+        if io_pool is not None:
+            io_pool.shutdown(wait=True)
     result.pop('cartographicMask', None)
     result.pop('orientationConfirmed', None)
     # Prefer direct geographic evidence. A low-resolution copy may inherit
@@ -593,10 +652,17 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
         state['frame'] = copy.deepcopy(previous['frame'])
     if reg is not None:
         progress(60, '生成统一坐标叠层与目标点')
-        state['extent'] = warp_overlay(image, reg, directory/'overlay.png', frame=frame)
-        state['overlayScope'] = 'full-sheet'
         terrain = cv2.imread(str(directory/'terrain.png'), cv2.IMREAD_UNCHANGED)
-        warp_overlay(terrain, reg, directory/'terrain-warp.png', frame=frame, max_side=1200, nearest=True)
+        if native.worker_threads(2) > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ov_fut = pool.submit(warp_overlay, image, reg, directory/'overlay.png', frame=frame)
+                tw_fut = pool.submit(warp_overlay, terrain, reg, directory/'terrain-warp.png', frame=frame, max_side=1200, nearest=True)
+                state['extent'] = ov_fut.result()
+                tw_fut.result()
+        else:
+            state['extent'] = warp_overlay(image, reg, directory/'overlay.png', frame=frame)
+            warp_overlay(terrain, reg, directory/'terrain-warp.png', frame=frame, max_side=1200, nearest=True)
+        state['overlayScope'] = 'full-sheet'
         project_controls(state)
     elif places:
         progress(60, '生成候选位置的叠层预览')
@@ -882,7 +948,7 @@ def sheet_legend(state):
         temporary = tempfile.NamedTemporaryFile(dir=directory, suffix='.tmp', delete=False)
         try:
             with temporary:
-                np.savez_compressed(temporary, classes=classes, metadata=json.dumps(metadata))
+                graph_cache.save(temporary, classes=classes, metadata=json.dumps(metadata))
             Path(temporary.name).replace(path)
         finally:
             Path(temporary.name).unlink(missing_ok=True)
@@ -1273,14 +1339,22 @@ def plan_course(request, progress=lambda p, m: None, operation_id=None, auto_tea
 
 def offered_places(image, places, frame, directory):
     """Previews of the refused registration's distinct places, best first."""
-    offered = []
-    for index, (value, reg, quality) in enumerate(places[:len(store.PLACE_PREVIEWS)]):
-        offered.append({'id': f'place-{index+1}', 'support': None if value is None else round(float(value), 4), 'method': quality.get('method'),
-                        'p95ErrorM': quality.get('p95ErrorM'), 'thinValidation': bool(quality.get('thinValidation')),
-                        'approximate': bool(quality.get('approximate')),
-                        'extent': warp_overlay(image, reg, directory/store.PLACE_PREVIEWS[index], frame=frame, max_side=900),
-                        'preview': store.PLACE_PREVIEWS[index], 'registration': reg.as_dict(), 'quality': quality})
-    return offered
+    items = list(enumerate(places[:len(store.PLACE_PREVIEWS)]))
+
+    def _render(entry):
+        index, (value, reg, quality) = entry
+        extent = warp_overlay(image, reg, directory/store.PLACE_PREVIEWS[index], frame=frame, max_side=900)
+        return {'id': f'place-{index+1}', 'support': None if value is None else round(float(value), 4), 'method': quality.get('method'),
+                'p95ErrorM': quality.get('p95ErrorM'), 'thinValidation': bool(quality.get('thinValidation')),
+                'approximate': bool(quality.get('approximate')),
+                'extent': extent,
+                'preview': store.PLACE_PREVIEWS[index], 'registration': reg.as_dict(), 'quality': quality}
+
+    workers = native.worker_threads(4)
+    if workers > 1 and len(items) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+            return list(pool.map(_render, items))
+    return [_render(item) for item in items]
 
 
 def adopt_place(asset_id, place_id, expected_version=None, operation_id=None):
@@ -1333,10 +1407,17 @@ def _apply_registration(asset_id, state, reg, quality, operation_id, conflict):
     initial_stamp = editing_stamp(state)
     with tempfile.TemporaryDirectory(prefix='.anchors-', dir=store.asset_dir(asset_id)) as temporary:
         directory = Path(temporary)
-        state['extent'] = warp_overlay(image, reg, directory/'overlay.png', frame=frame)
-        state['overlayScope'] = 'full-sheet'
         terrain = cv2.imread(str(store.artifact_path(state, 'terrain.png')), cv2.IMREAD_UNCHANGED)
-        warp_overlay(terrain, reg, directory/'terrain-warp.png', frame=frame, max_side=1200, nearest=True)
+        if native.worker_threads(2) > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ov_fut = pool.submit(warp_overlay, image, reg, directory/'overlay.png', frame=frame)
+                tw_fut = pool.submit(warp_overlay, terrain, reg, directory/'terrain-warp.png', frame=frame, max_side=1200, nearest=True)
+                state['extent'] = ov_fut.result()
+                tw_fut.result()
+        else:
+            state['extent'] = warp_overlay(image, reg, directory/'overlay.png', frame=frame)
+            warp_overlay(terrain, reg, directory/'terrain-warp.png', frame=frame, max_side=1200, nearest=True)
+        state['overlayScope'] = 'full-sheet'
         state['version'] += 1
         state['reviewed'] = False
         state['graphHash'] = None

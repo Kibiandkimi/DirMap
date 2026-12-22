@@ -76,19 +76,23 @@ def detect_stairs(image, controls, protected):
     # the rest of an otherwise visible tread cell. Segment visible ground
     # after removing protected pixels, instead of rejecting a whole cell.
     light_ground = ((gray > 185) & (protected == 0)).astype(np.uint8)
+    ground_mask = ((hsv[:, :, 1] < 45) | ((hsv[:, :, 0] < 35) & (hsv[:, :, 1] < 170))) & (hsv[:, :, 2] > 200)
     _, labels, stats, centers = cv2.connectedComponentsWithStats(light_ground, connectivity=4)
     cells = []
-    for label, (x, y, width, height, area) in enumerate(stats):
-        if label == 0 or not 3 <= area <= radius*radius*2 or max(width, height) > radius*3:
-            continue
+    if len(stats) > 1:
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        max_wh = np.maximum(stats[1:, cv2.CC_STAT_WIDTH], stats[1:, cv2.CC_STAT_HEIGHT])
+        valid_labels = (np.flatnonzero((areas >= 3) & (areas <= radius*radius*2) & (max_wh <= radius*3))+1).tolist()
+    else:
+        valid_labels = []
+    for label in valid_labels:
+        x, y, width, height, area = stats[label]
         local = labels[y:y+height, x:x+width] == label
-        yy, xx = np.nonzero(local)
         # Treads may be white, paved, or canopy grey, but not blue water,
         # olive gardens, or green vegetation with repeated plant markings.
-        color = hsv[y:y+height, x:x+width][local]
-        ground = ((color[:, 1] < 45) | ((color[:, 0] < 35) & (color[:, 1] < 170))) & (color[:, 2] > 200)
-        if np.mean(ground) < .85:
+        if float(ground_mask[y:y+height, x:x+width][local].mean()) < .85:
             continue
+        yy, xx = np.nonzero(local)
         points = np.column_stack((xx+x, yy+y)).astype(np.float32)
         rect = cv2.minAreaRect(points)
         box = cv2.boxPoints(rect)

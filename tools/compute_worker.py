@@ -198,14 +198,20 @@ class ComputeWorker:
                 tmp.unlink(missing_ok=True)
 
     def _populate_workspace(self, data_dir, job_id, lease_token, files, cancel_event):
+        entries = []
         for entry in files:
-            if cancel_event.is_set():
-                raise RuntimeError('任务已取消')
             rel = PurePosixPath(entry['relpath'])
             if rel.is_absolute() or '..' in rel.parts:
                 raise ValueError(f'非法任务输入路径：{entry["relpath"]}')
+            entries.append((entry, data_dir/rel))
+        missing = [entry for entry, _ in entries if not (self.blob_dir/entry['sha256']).is_file()]
+        if len(missing) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
+                list(pool.map(lambda e: self._ensure_blob(job_id, lease_token, e, cancel_event), missing))
+        for entry, target in entries:
+            if cancel_event.is_set():
+                raise RuntimeError('任务已取消')
             blob = self._ensure_blob(job_id, lease_token, entry, cancel_event)
-            target = data_dir/rel
             target.parent.mkdir(parents=True, exist_ok=True)
             # Hard-link large immutable files; copy mutable JSON manifests.
             if target.suffix == '.json':
@@ -278,10 +284,18 @@ class ComputeWorker:
                 env['DIRMAP_DATA_DIR'] = str(data_dir)
                 env['DIRMAP_CACHE_DIR'] = str(self.dirmap_cache)
                 env['PYTHONPATH'] = f'{ROOT}{os.pathsep}{env["PYTHONPATH"]}' if env.get('PYTHONPATH') else str(ROOT)
-                # Scale worker threads cleanly for multi-core desktops/Macs
-                per_slot = max(2, self.cpu_count//self.concurrency)
-                env.setdefault('DIRMAP_THREADS', str(min(12, max(per_slot, self.cpu_count//max(1, self.concurrency)))))
-                env.setdefault('DIRMAP_OCR_WORKERS', str(min(8, per_slot)))
+                # Scale worker threads dynamically: use all local CPU threads when
+                # running one job, and split fairly when multiple slots are active.
+                with self._busy_lock:
+                    active_slots = max(1, self._busy)
+                per_slot = max(2, self.cpu_count//active_slots)
+                env.setdefault('DIRMAP_THREADS', str(min(16, per_slot)))
+                env.setdefault('DIRMAP_OCR_WORKERS', str(min(16, per_slot)))
+                # Prevent OpenBLAS/OMP from spawning 16 spin-wait threads inside each
+                # Python worker thread during parallel registration/vision waves.
+                env.setdefault('OPENBLAS_NUM_THREADS', '1')
+                env.setdefault('OMP_NUM_THREADS', '1')
+                env.setdefault('MKL_NUM_THREADS', '1')
 
                 state.update(pct=5.0, msg=f'节点 {self.name} 正在计算')
                 proc = subprocess.Popen(

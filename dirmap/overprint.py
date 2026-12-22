@@ -17,9 +17,9 @@ def _angle_workers():
         return 1
     raw = os.environ.get('DIRMAP_THREADS')
     try:
-        return max(1, min(8, int(raw) if raw else min(6, cpus)))
+        return max(1, min(12, int(raw) if raw else min(12, cpus)))
     except ValueError:
-        return min(6, cpus)
+        return min(12, cpus)
 
 
 def annotation_mask(purple, controls, text_ink=None):
@@ -87,33 +87,47 @@ def continue_barriers(black, unknown, maximum_gap):
     if not len(xx):
         return repaired
     height, width = black.shape
+    # Restrict 12-angle morphology and ray-marching to the tight ROI around unknown.
+    pad = int(maximum_gap)+8
+    ry0, ry1 = max(0, int(yy.min())-pad), min(height, int(yy.max())+pad+1)
+    rx0, rx1 = max(0, int(xx.min())-pad), min(width, int(xx.max())+pad+1)
+    grown_roi = grown[ry0:ry1, rx0:rx1]
+    visible_roi = visible[ry0:ry1, rx0:rx1]
+    unknown_roi = unknown[ry0:ry1, rx0:rx1]
+    lxx, lyy = xx-rx0, yy-ry0
+    rh, rw = unknown_roi.shape
     angles = list(np.arange(0, np.pi, np.pi/12))
 
     def check_angle(angle):
         direction = _line_kernel(7, angle)
-        supported = cv2.morphologyEx(grown, cv2.MORPH_OPEN, direction)
-        supported &= visible
+        supported = cv2.morphologyEx(grown_roi, cv2.MORPH_OPEN, direction)
+        supported &= visible_roi
         vector = np.array([np.cos(angle), np.sin(angle)])
         offsets = np.rint(np.arange(1, maximum_gap+1)[:, None]*vector).astype(int)
         offsets = list(dict.fromkeys(tuple(offset) for offset in offsets if np.any(offset)))
         sides, distances = [], []
         for sign in (1, -1):
-            active = np.ones(len(xx), bool)
-            found = np.zeros(len(xx), bool)
-            travelled = np.full(len(xx), np.inf)
+            active = np.arange(len(lxx), dtype=np.int32)
+            found = np.zeros(len(lxx), bool)
+            travelled = np.full(len(lxx), np.inf)
             for dx, dy in offsets:
-                x, y = xx+sign*dx, yy+sign*dy
-                valid = active & (x >= 0) & (x < width) & (y >= 0) & (y < height)
-                indices = np.flatnonzero(valid)
-                active = np.zeros(len(xx), bool)
-                if not len(indices):
+                if not len(active):
                     break
-                px, py = x[indices], y[indices]
-                observed = unknown[py, px] == 0
-                hits = indices[observed & (supported[py, px] > 0)]
-                found[hits] = True
-                travelled[hits] = np.hypot(dx, dy)
-                active[indices[~observed]] = True
+                x = lxx[active]+sign*dx
+                y = lyy[active]+sign*dy
+                in_bounds = (x >= 0) & (x < rw) & (y >= 0) & (y < rh)
+                if not in_bounds.any():
+                    break
+                indices = active[in_bounds]
+                px, py = x[in_bounds], y[in_bounds]
+                observed = unknown_roi[py, px] == 0
+                if observed.any():
+                    obs_idx = indices[observed]
+                    hits = obs_idx[supported[py[observed], px[observed]] > 0]
+                    if len(hits):
+                        found[hits] = True
+                        travelled[hits] = np.hypot(dx, dy)
+                active = indices[~observed]
             sides.append(found)
             distances.append(travelled)
         return sides[0] & sides[1] & (distances[0]+distances[1] <= maximum_gap+2)
@@ -145,41 +159,53 @@ def continue_roof_boundaries(image, unknown, roof, controls):
         return result
     radii = [c['radiusPx'] for c in controls]
     reach = max(6, min(20, int(np.ceil((np.median(radii) if radii else 15)*.5))))
-    _, saturation, value = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2HSV))
-    known = unknown == 0
-    dark = (roof > 0) & known
+    uy, ux = np.nonzero(unknown)
+    height, width = result.shape
+    pad = reach+4
+    ry0, ry1 = max(0, int(uy.min())-pad), min(height, int(uy.max())+pad+1)
+    rx0, rx1 = max(0, int(ux.min())-pad), min(width, int(ux.max())+pad+1)
+    unk_roi = unknown[ry0:ry1, rx0:rx1]
+    roof_roi = roof[ry0:ry1, rx0:rx1]
+    _, saturation, value = cv2.split(cv2.cvtColor(image[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2HSV))
+    known = unk_roi == 0
+    dark = (roof_roi > 0) & known
     light = (value > 205) & (saturation < 60) & known
     roof_distance = cv2.distanceTransform((~dark).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
     light_distance = cv2.distanceTransform((~light).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-    candidates = (unknown > 0) & (roof_distance <= reach) & (roof_distance <= light_distance+1)
+    candidates = (unk_roi > 0) & (roof_distance <= reach) & (roof_distance <= light_distance+1)
     yy, xx = np.nonzero(candidates)
     if not len(xx):
         return result
-    height, width = result.shape
+    rh, rw = unk_roi.shape
     opposed = np.zeros(len(xx), bool)
     for angle in np.linspace(0, np.pi, 24, endpoint=False):
         direction = np.array([np.cos(angle), np.sin(angle)])
         offsets = np.rint(np.arange(.5, reach+.1, .5)[:, None]*direction).astype(int)
         offsets = list(dict.fromkeys(tuple(offset) for offset in offsets if np.any(offset)))
         sides = []
+        todo_all = np.flatnonzero(~opposed)
+        if not len(todo_all):
+            break
         for sign in (1, -1):
-            active = ~opposed
+            active = todo_all
             found = np.zeros(len(xx), bool)
             for dx, dy in offsets:
-                x, y = xx+sign*dx, yy+sign*dy
-                valid = active & (x >= 0) & (x < width) & (y >= 0) & (y < height)
-                indices = np.flatnonzero(valid)
-                active = np.zeros(len(xx), bool)
-                if not len(indices):
+                if not len(active):
                     break
-                px, py = x[indices], y[indices]
+                x = xx[active]+sign*dx
+                y = yy[active]+sign*dy
+                in_bounds = (x >= 0) & (x < rw) & (y >= 0) & (y < rh)
+                if not in_bounds.any():
+                    break
+                indices = active[in_bounds]
+                px, py = x[in_bounds], y[in_bounds]
                 found[indices] |= light[py, px]
-                active[indices] = unknown[py, px] > 0
+                active = indices[unk_roi[py, px] > 0]
             sides.append(found)
         opposed |= sides[0] & sides[1]
         if opposed.all():
             break
-    result[yy[~opposed], xx[~opposed]] = 255
+    result[ry0+yy[~opposed], rx0+xx[~opposed]] = 255
     return result
 
 
@@ -193,14 +219,22 @@ def restore(image, purple, annotations, restrictions, black, controls):
     # can be neutral grey, outside every purple hue test. Require open green
     # on opposite sides of that narrow edge, so a real roof beside grass is
     # not painted away. Dark walls cannot enter this light-grey fringe.
-    green = (hsv[:, :, 0] >= 40) & (hsv[:, :, 0] <= 90) & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 195)
-    opposed = np.zeros(green.shape, bool)
-    height, width = green.shape
-    for distance in (4, 5, 6):
-        for dx, dy in ((distance, 0), (0, distance), (distance, distance), (distance, -distance)):
-            x0, x1, y0, y1 = abs(dx), width-abs(dx), abs(dy), height-abs(dy)
-            opposed[y0:y1, x0:x1] |= green[y0+dy:y1+dy, x0+dx:x1+dx] & green[y0-dy:y1-dy, x0-dx:x1-dx]
-    fringe |= nearby & opposed & (hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 108)
+    cand_neutral = nearby & (hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 108)
+    cy, cx = np.nonzero(cand_neutral)
+    if len(cx):
+        green = (hsv[:, :, 0] >= 40) & (hsv[:, :, 0] <= 90) & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 195)
+        height, width = green.shape
+        hit = np.zeros(len(cx), bool)
+        for distance in (4, 5, 6):
+            for dx, dy in ((distance, 0), (0, distance), (distance, distance), (distance, -distance)):
+                x0, x1, y0, y1 = abs(dx), width-abs(dx), abs(dy), height-abs(dy)
+                ok = (cx >= x0) & (cx < x1) & (cy >= y0) & (cy < y1) & ~hit
+                if not ok.any():
+                    continue
+                idx = np.flatnonzero(ok)
+                ix, iy = cx[idx], cy[idx]
+                hit[idx] = green[iy+dy, ix+dx] & green[iy-dy, ix-dx]
+        fringe[cy[hit], cx[hit]] = True
     unknown = ((annotations > 0) | fringe) & (restrictions == 0)
     unknown = unknown.astype(np.uint8)*255
     if not unknown.any():
@@ -209,8 +243,14 @@ def restore(image, purple, annotations, restrictions, black, controls):
     # mixes the roofs on both sides of a covered passage into its hidden
     # centre. Navier-Stokes inpainting follows the visible isophotes instead;
     # observed pixels and independently continued black barriers still win.
-    recovered = cv2.inpaint(image, unknown, 1, cv2.INPAINT_NS)
     radii = [c['radiusPx'] for c in controls]
     gap = max(9, min(49, round((np.median(radii) if radii else 12)*1.2)))
-    barriers = continue_barriers(black, unknown, gap)
+    if _angle_workers() > 1:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            inp_fut = pool.submit(cv2.inpaint, image, unknown, 1, cv2.INPAINT_NS)
+            barriers = continue_barriers(black, unknown, gap)
+            recovered = inp_fut.result()
+    else:
+        recovered = cv2.inpaint(image, unknown, 1, cv2.INPAINT_NS)
+        barriers = continue_barriers(black, unknown, gap)
     return recovered, unknown, barriers

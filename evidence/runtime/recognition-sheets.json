@@ -1,7 +1,7 @@
 {
-  "checkedAt": "2026-12-21T03:29:08Z",
+  "checkedAt": "2026-12-22T13:44:21Z",
   "scope": "Recognise every real sheet at hand and compare it with its checked record.\n\nSo far each new place has broken something, and a fix for one sheet is only\nsafe if the others still read the same. The sheets are the teacher's own and\nare not in the repository: they are found by content hash among the built-in\nimages, the local workbenches and `evidence/sheets/` (untracked; put a copy of\na new sheet there). A sheet that is not on this machine is reported as absent,\nnot as passed.\n\nThe record holds what recognition produced when its output was last accepted\nfor each sheet: the printed numbers, the other course symbols, the reference\ncards and where each lies in working pixels. The numbers were compared with\nthe sheet; the positions are the detector's own. It is a regression reference\nfor these sheets, not ground truth measured independently and not evidence\nabout sheets it does not list. `--record` rewrites it from the current output\nand should only follow a look at that output.\n",
-  "implementationSignature": "ce10ff645aae3b85f50d9b54a630a6030ea973aa305347ed1571d0d6821c8bd5",
+  "implementationSignature": "8cbc4bbf1078ba7480f70b2033985c3c514b62913000ff46e91407d06128e138",
   "cases": [
     {
       "sheet": "中山公园—南头古城（2026-11-28 导入，31–62）",
@@ -9,7 +9,7 @@
       "differences": [],
       "targets": 32,
       "cards": 32,
-      "elapsedSec": 30.9
+      "elapsedSec": 17.5
     },
     {
       "sheet": "大沙河公园（31–62）",
@@ -17,7 +17,7 @@
       "differences": [],
       "targets": 32,
       "cards": 32,
-      "elapsedSec": 42.1
+      "elapsedSec": 16.6
     },
     {
       "sheet": "粤海校区拼版（31–47）",
@@ -25,7 +25,7 @@
       "differences": [],
       "targets": 17,
       "cards": 17,
-      "elapsedSec": 34.5
+      "elapsedSec": 17.9
     },
     {
       "sheet": "粤海校区拼版，微信压缩",
@@ -33,7 +33,7 @@
       "differences": [],
       "targets": 17,
       "cards": 17,
-      "elapsedSec": 32.2
+      "elapsedSec": 18.3
     },
     {
       "sheet": "丽湖校区（31–62）",
@@ -41,7 +41,7 @@
       "differences": [],
       "targets": 32,
       "cards": 32,
-      "elapsedSec": 46.9
+      "elapsedSec": 19.5
     },
     {
       "sheet": "深大定向图 1",
@@ -49,7 +49,7 @@
       "differences": [],
       "targets": 10,
       "cards": 0,
-      "elapsedSec": 20.4
+      "elapsedSec": 11.0
     },
     {
       "sheet": "深大定向图 2",
@@ -57,7 +57,7 @@
       "differences": [],
       "targets": 6,
       "cards": 0,
-      "elapsedSec": 8.9
+      "elapsedSec": 3.8
     },
     {
       "sheet": "深大定向图 3",
@@ -65,7 +65,7 @@
       "differences": [],
       "targets": 16,
       "cards": 0,
-      "elapsedSec": 16.6
+      "elapsedSec": 10.4
     },
     {
       "sheet": "中山公园底图（无课程标记）",
@@ -73,10 +73,10 @@
       "differences": [],
       "targets": 0,
       "cards": 0,
-      "elapsedSec": 8.1
+      "elapsedSec": 4.0
     }
   ],
-  "peakRssMiB": 2176,
+  "peakRssMiB": 2655,
   "absent": [],
   "allSheetsAtHandUnchanged": true
 }

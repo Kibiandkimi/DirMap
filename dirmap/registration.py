@@ -1,6 +1,8 @@
 """Automatic semantic matching, robust alignment, local correction, and warp."""
 
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from collections import defaultdict
 from pathlib import Path
 
@@ -8,6 +10,7 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
+from . import native
 from .geometry import Frame, Registration, affine_points, fit_affine, mercator, unmercator
 
 
@@ -28,8 +31,57 @@ class Matcher:
         self.target = {kind: [f for f in reference if f['kind'] == kind] for kind in self.source}
         self.trees = {kind: cKDTree([f['center'] for f in values]) for kind, values in self.target.items() if values}
         self.arrays = {}
+        self.source_arrays = {}
         for kind, values in self.target.items():
             self.arrays[kind] = (np.array([f['area'] for f in values]), np.array([f['aspect'] for f in values]))
+        for kind, values in self.source.items():
+            if values:
+                self.source_arrays[kind] = (
+                    np.array([f['center'] for f in values], dtype=float),
+                    np.array([f['area'] for f in values], dtype=float)[:, None],
+                    np.array([f['aspect'] for f in values], dtype=float)[:, None],
+                )
+
+    def _score_only(self, matrix, max_distance=45):
+        score = 0.
+        count = 0
+        scale2 = abs(np.linalg.det(matrix[:, :2]))
+        linear_t = matrix[:, :2].T
+        shift = matrix[:, 2]
+        for kind in self.source:
+            sources, targets = self.source[kind], self.target[kind]
+            if not sources or not targets:
+                continue
+            src_centers, src_area, src_aspect = self.source_arrays[kind]
+            points = src_centers @ linear_t + shift
+            distance, indexes = self.trees[kind].query(points, k=min(5, len(targets)))
+            if distance.ndim == 1:
+                distance, indexes = distance[:, None], indexes[:, None]
+            area, aspect = self.arrays[kind]
+            area_error = np.abs(np.log(src_area*scale2 / area[indexes]))
+            aspect_error = np.abs(np.log(src_aspect / aspect[indexes]))
+            combined = distance + 15*area_error + 10*aspect_error
+            plausible = (distance <= max_distance) & (area_error <= 1.1) & (aspect_error <= .8)
+            best = np.argmin(combined, axis=1)
+            row_idx = np.arange(len(sources))
+            best_vals = combined[row_idx, best]
+            best_plaus = plausible[row_idx, best]
+            if not best_plaus.any():
+                continue
+            plaus_counts = plausible.sum(axis=1)
+            used = set()
+            kind_weight = 4. if kind == 'water' else 1.
+            for i in np.argsort(best_vals):
+                if not best_plaus[i]:
+                    continue
+                j = int(best[i])
+                target_index = int(indexes[i, j])
+                if target_index in used:
+                    continue
+                used.add(target_index)
+                score += (kind_weight/int(plaus_counts[i]))*math.exp(-.5*(float(best_vals[i])/25)**2)
+                count += 1
+        return score, count
 
     def matches(self, matrix, max_distance=45):
         pairs = []
@@ -39,13 +91,14 @@ class Matcher:
             sources, targets = self.source[kind], self.target[kind]
             if not sources or not targets:
                 continue
-            points = affine_points(matrix, [f['center'] for f in sources])
+            src_centers, src_area, src_aspect = self.source_arrays[kind]
+            points = affine_points(matrix, src_centers)
             distance, indexes = self.trees[kind].query(points, k=min(5, len(targets)))
             if distance.ndim == 1:
                 distance, indexes = distance[:, None], indexes[:, None]
             area, aspect = self.arrays[kind]
-            area_error = np.abs(np.log(np.array([f['area'] for f in sources])[:, None]*scale2 / area[indexes]))
-            aspect_error = np.abs(np.log(np.array([f['aspect'] for f in sources])[:, None] / aspect[indexes]))
+            area_error = np.abs(np.log(src_area*scale2 / area[indexes]))
+            aspect_error = np.abs(np.log(src_aspect / aspect[indexes]))
             combined = distance + 15*area_error + 10*aspect_error
             plausible = (distance <= max_distance) & (area_error <= 1.1) & (aspect_error <= .8)
             best = np.argmin(combined, axis=1)
@@ -67,6 +120,87 @@ class Matcher:
                               'errorM': float(distance[i, j]), 'shapeError': float(area_error[i, j]+aspect_error[i, j])})
         return score, pairs
 
+    def _best_hypothesis(self, matrices, max_distance=45):
+        if not matrices:
+            return -1., None, 0
+        m_total = len(matrices)
+        mats = np.asarray(matrices, dtype=np.float64)
+        scale2_all = np.abs(mats[:, 0, 0]*mats[:, 1, 1]-mats[:, 0, 1]*mats[:, 1, 0])
+        active_kinds = [(kind, 4. if kind == 'water' else 1., min(5, len(self.target[kind])))
+                        for kind in self.source if self.source[kind] and self.target[kind]]
+
+        def _eval_slice(bounds):
+            i0, i1 = bounds
+            c = i1-i0
+            m_sub = mats[i0:i1]
+            lin_t = m_sub[:, :, :2].transpose(0, 2, 1)  # (C, 2, 2)
+            shifts = m_sub[:, None, :, 2]  # (C, 1, 2)
+            s2 = scale2_all[i0:i1, None, None]  # (C, 1, 1)
+            scores = np.zeros(c, dtype=np.float64)
+            counts = np.zeros(c, dtype=np.int32)
+            for kind, kind_weight, k_nn in active_kinds:
+                src_centers, src_area, src_aspect = self.source_arrays[kind]
+                n_src = len(src_centers)
+                pts = np.einsum('sj,cjk->csk', src_centers, lin_t)+shifts
+                dist, idx = self.trees[kind].query(pts.reshape(-1, 2), k=k_nn)
+                if k_nn == 1:
+                    dist = dist.reshape(c, n_src, 1)
+                    idx = idx.reshape(c, n_src, 1)
+                else:
+                    dist = dist.reshape(c, n_src, k_nn)
+                    idx = idx.reshape(c, n_src, k_nn)
+                area, aspect = self.arrays[kind]
+                area_err = np.abs(np.log((src_area[None, :, :]*s2)/area[idx]))
+                aspect_err = np.abs(np.log(src_aspect[None, :, :]/aspect[idx]))
+                combined = dist+15.*area_err+10.*aspect_err
+                plausible = (dist <= max_distance) & (area_err <= 1.1) & (aspect_err <= .8)
+                best_j = np.argmin(combined, axis=2)  # (C, S)
+                ci = np.arange(c)[:, None]
+                si = np.arange(n_src)[None, :]
+                best_vals = combined[ci, si, best_j]
+                best_plaus = plausible[ci, si, best_j]
+                best_tidx = idx[ci, si, best_j]
+                plaus_counts = plausible.sum(axis=2)
+                any_row = np.flatnonzero(best_plaus.any(axis=1))
+                for m in any_row.tolist():
+                    valid_i = np.flatnonzero(best_plaus[m])
+                    vals = best_vals[m, valid_i]
+                    tids = best_tidx[m, valid_i]
+                    pc = plaus_counts[m, valid_i]
+                    if len(valid_i) > 1:
+                        order = np.argsort(vals)
+                        vals = vals[order]; tids = tids[order]; pc = pc[order]
+                    used = set()
+                    sc = 0.
+                    cnt = 0
+                    for v, tid, pcnt in zip(vals.tolist(), tids.tolist(), pc.tolist()):
+                        if tid in used:
+                            continue
+                        used.add(tid)
+                        sc += (kind_weight/pcnt)*math.exp(-.5*(v/25.)**2)
+                        cnt += 1
+                    scores[m] += sc
+                    counts[m] += cnt
+            best_local = int(np.argmax(scores))
+            return float(scores[best_local]), matrices[i0+best_local], int(counts[best_local])
+
+        # Bound each chunk so per-worker scratch memory stays under ~8 MiB regardless
+        # of hypothesis count or source feature count (safe on 892 MiB VMs).
+        max_src = max((len(self.source[kind]) for kind, _, _ in active_kinds), default=1)
+        max_chunk = max(8, min(256, 200000//max(1, max_src*5)))
+        workers = native.worker_threads(12) if (os.cpu_count() or 2) > 2 else 1
+        slices = [(i, min(m_total, i+max_chunk)) for i in range(0, m_total, max_chunk)]
+        if workers > 1 and len(slices) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(slices))) as pool:
+                chunk_results = list(pool.map(_eval_slice, slices))
+        else:
+            chunk_results = [_eval_slice(sl) for sl in slices]
+        best = (-1., None, 0)
+        for item in chunk_results:
+            if item[0] > best[0]:
+                best = item
+        return best
+
     def initial(self, width, height):
         self.seed_kind = 'water'
         try:
@@ -87,18 +221,17 @@ class Matcher:
         targets = [f for f in self.target['water'] if f['area'] > 400]
         if not sources or not targets:
             raise ValueError("缺少可匹配水体。请补充建筑/路口同名点，或导入校园参考。")
-        best = (-1., None, [])
         reflect = np.diag([1., -1.])
-        candidates = 0
+        target_angles = [principal_angle(target['points']) for target in targets]
+        matrices = []
         for source in sources:
             a = principal_angle(np.asarray(source['points']) @ reflect)
-            for target in targets:
+            for target, b in zip(targets, target_angles):
                 if abs(math.log(source['aspect']/target['aspect'])) > .75:
                     continue
                 scale = math.sqrt(target['area']/source['area'])
                 if not 250 < max(width, height)*scale < 4200:
                     continue
-                b = principal_angle(target['points'])
                 for flip in (0, math.pi):
                     for delta in (-.12, 0, .12):
                         angle = b-a+flip+delta
@@ -106,14 +239,11 @@ class Matcher:
                         for factor in (.9, 1, 1.1):
                             linear = scale*factor*rotate @ reflect
                             shift = np.array(target['center'])-linear @ source['center']
-                            matrix = np.column_stack((linear, shift))
-                            score, pairs = self.matches(matrix)
-                            candidates += 1
-                            if score > best[0]:
-                                best = (score, matrix, pairs)
-        if best[1] is None or len(best[2]) < 6:
+                            matrices.append(np.column_stack((linear, shift)))
+        _, best_matrix, best_count = self._best_hypothesis(matrices)
+        if best_matrix is None or best_count < 6:
             raise ValueError("自动地物匹配证据不足，请在原图与底图补充同名点")
-        return best[1], candidates
+        return best_matrix, len(matrices)
 
     def _building_seed(self, width, height):
         """Hypotheses from one large roof each; the sheet must then agree.
@@ -129,19 +259,18 @@ class Matcher:
         centres = np.array([f['center'] for f in self.target['building']])
         lower, upper = centres.min(axis=0)-300, centres.max(axis=0)+300
         middle = np.array([width/2, height/2])
-        best = (-1., None, [])
         reflect = np.diag([1., -1.])
-        candidates = 0
+        target_angles = [principal_angle(target['points']) for target in targets]
+        matrices = []
         for source in sources:
             a = principal_angle(np.asarray(source['points']) @ reflect)
             turns = (0, math.pi/2, math.pi, 3*math.pi/2) if source['aspect'] < 1.4 else (0, math.pi)
-            for target in targets:
+            for target, b in zip(targets, target_angles):
                 if abs(math.log(source['aspect']/target['aspect'])) > .35:
                     continue
                 scale = math.sqrt(target['area']/source['area'])
                 if not 150 < max(width, height)*scale < 4200:
                     continue
-                b = principal_angle(target['points'])
                 for turn in turns:
                     angle = b-a+turn
                     rotate = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
@@ -151,14 +280,11 @@ class Matcher:
                         centre = linear @ middle+shift
                         if np.any(centre < lower) or np.any(centre > upper):
                             continue
-                        matrix = np.column_stack((linear, shift))
-                        score, pairs = self.matches(matrix)
-                        candidates += 1
-                        if score > best[0]:
-                            best = (score, matrix, pairs)
-        if best[1] is None or len(best[2]) < 8:
+                        matrices.append(np.column_stack((linear, shift)))
+        _, best_matrix, best_count = self._best_hypothesis(matrices)
+        if best_matrix is None or best_count < 8:
             raise ValueError("自动地物匹配证据不足，请在原图与底图补充同名点")
-        return best[1], candidates
+        return best_matrix, len(matrices)
 
 
 def _corners(points, tolerance):
@@ -614,11 +740,12 @@ def warp_overlay(image, reg, output, frame=None, max_side=1700, nearest=False):
     width, height = np.maximum(1, np.ceil(span*factor).astype(int))
     output_image = np.zeros((height, width, 4), np.uint8)
     source = cv2.cvtColor(image, cv2.COLOR_BGR2BGRA) if image.shape[2] == 3 else image
-    # Small stripes avoid giant XY/triangle arrays in memory.
-    for y in range(0, height, 100):
-        rows = min(100, height-y)
-        xx, yy = np.meshgrid(lower[0]+(np.arange(width)+.5)/width*span[0],
-                             upper[1]-(np.arange(y, y+rows)+.5)/height*span[1])
+    # Stripes avoid giant XY arrays in memory while amortizing Python/C++ dispatch.
+    xs_line = lower[0]+(np.arange(width)+.5)/width*span[0]
+    for y in range(0, height, 256):
+        rows = min(256, height-y)
+        yy_line = upper[1]-(np.arange(y, y+rows)+.5)/height*span[1]
+        xx, yy = np.meshgrid(xs_line, yy_line)
         world = np.column_stack((xx.ravel(), yy.ravel()))
         pixels = display.inverse(frame.to_local(unmercator(world)), index_bounds=local_bounds)
         valid = np.isfinite(pixels).all(axis=1)
@@ -628,5 +755,5 @@ def warp_overlay(image, reg, output, frame=None, max_side=1700, nearest=False):
         output_image[y:y+rows] = cv2.remap(source, mx, my,
                                          cv2.INTER_NEAREST if nearest else cv2.INTER_LINEAR,
                                          borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
-    cv2.imwrite(str(Path(output)), output_image, [cv2.IMWRITE_PNG_COMPRESSION, 7])
+    cv2.imwrite(str(Path(output)), output_image, [cv2.IMWRITE_PNG_COMPRESSION, 3])
     return [float(lower[0]), float(lower[1]), float(upper[0]), float(upper[1])]

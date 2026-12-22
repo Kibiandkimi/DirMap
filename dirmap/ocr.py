@@ -16,15 +16,18 @@ from .symbols import course_ink_mask
 
 def _ocr_workers():
     raw = os.environ.get('DIRMAP_OCR_WORKERS') or os.environ.get('DIRMAP_THREADS')
+    cpus = os.cpu_count() or 2
     if raw:
         try:
-            return max(1, min(8, int(raw)))
+            return max(1, min(16, int(raw)))
         except ValueError:
             pass
-    return max(1, min(6, os.cpu_count() or 2))
+    return max(1, min(12, cpus))
 
 
 def number_words(mask, executable, output=None, offset=(0, 0), scale=1, psm=11, smooth=0):
+    if mask.size == 0 or not np.any(mask):
+        return []
     border = 16
     crop = cv2.copyMakeBorder(255-mask, border, border, border, border, cv2.BORDER_CONSTANT, value=255)
     if scale != 1:
@@ -231,12 +234,137 @@ def label_controls(purple, controls, text_ink=None, shades=None):
         return control['id'], options
 
     eligible_controls = [c for c in controls if c['id'] in eligible]
-    readings = {}
-    if workers > 1 and len(eligible_controls) > 1:
-        with ThreadPoolExecutor(max_workers=min(workers, len(eligible_controls))) as pool:
-            results = list(pool.map(read_one, eligible_controls))
+    # Flatten OCR crops across all eligible controls into one shared worker pool
+    # so one difficult control with 15 fallback crops never stalls the pipeline.
+    if workers > 1 and eligible_controls:
+        def _own_for(control, point, radius, word):
+            return (np.linalg.norm(word['center']-point) < radius*4.8 and
+                    min(normal, key=lambda c: np.linalg.norm(word['center']-c['pixel'])/c['radiusPx'])['id'] == control['id'])
+
+        crop_jobs = {}  # key -> (mask_crop, offset, scale, psm, smooth)
+        per_control_phase1 = {}  # cid -> list of (key, filter_mode)
+        for control in eligible_controls:
+            cid = control['id']
+            point, radius = np.asarray(control['pixel']), control['radiusPx']
+            nearby = [word for word in global_words if _own_for(control, point, radius, word)]
+            seen_local = set()
+            refs = []
+
+            def enqueue(mask_crop, offset=(0, 0), scale=1, psm=11, smooth=0, mode='all'):
+                if mask_crop.size == 0 or not np.any(mask_crop):
+                    return
+                key = (offset, round(float(scale), 2), psm, round(float(smooth), 2), mask_crop.shape, mask_crop.tobytes())
+                if key in seen_local:
+                    return
+                seen_local.add(key)
+                if key not in crop_jobs:
+                    crop_jobs[key] = (mask_crop, offset, scale, psm, smooth)
+                refs.append((key, mode))
+
+            single = [word for word in nearby if len(word['label']) == 1 and word['confidence'] > 90]
+            if single:
+                for mask in stroke_masks:
+                    for left, top, right, bottom in glyph_rows(mask, point, radius):
+                        h = bottom-top
+                        supported = False
+                        for word in single:
+                            a, b, c, d = word['box']; wh = d-b
+                            overlap = min(bottom, d)-max(top, b)
+                            if (.7*wh <= h <= wh*1.4 and overlap >= wh*.7
+                                    and left <= word['center'][0] <= right
+                                    and right-left >= c-a+wh*.3
+                                    and (left < a-wh*.2 or right > c+wh*.2)):
+                                supported = True; break
+                        if supported:
+                            enqueue(mask[top:bottom, left:right], (left, top), scale=max(2, 48/h), psm=7, mode='multi85')
+            needs_fallback = not any(word['confidence'] > 90 for word in nearby)
+            if needs_fallback:
+                for factor in (3, 4.5):
+                    x0, y0 = np.maximum(0, np.floor(point-radius*factor).astype(int))
+                    x1, y1 = np.minimum([width, height], np.ceil(point+radius*factor).astype(int))
+                    enqueue(clean[y0:y1, x0:x1], (x0, y0), scale=2)
+                x0, y0 = np.maximum(0, np.floor(point+[radius*.35, -radius*3.6]).astype(int))
+                x1, y1 = np.minimum([width, height], np.ceil(point+[radius*3.2, -radius*.35]).astype(int))
+                if x1 > x0 and y1 > y0:
+                    enqueue(clean[y0:y1, x0:x1], (x0, y0), scale=3, psm=7)
+                for mask in fallback_masks:
+                    if x1 > x0 and y1 > y0:
+                        enqueue(mask[y0:y1, x0:x1], (x0, y0), scale=4, psm=7)
+                        opened = cv2.morphologyEx(mask[y0:y1, x0:x1], cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+                        enqueue(opened, (x0, y0), scale=4, psm=11)
+                    for left, top, right, bottom in glyph_rows(mask, point, radius):
+                        enqueue(mask[top:bottom, left:right], (left, top), scale=max(2, 48/(bottom-top)), psm=7)
+            per_control_phase1[cid] = (refs, needs_fallback)
+
+        def _run_job(item):
+            key, (mask_crop, offset, scale, psm, smooth) = item
+            return key, number_words(mask_crop, executable, None, offset, scale, psm, smooth)
+
+        phase1_words = {}
+        if crop_jobs:
+            with ThreadPoolExecutor(max_workers=min(workers, len(crop_jobs))) as pool:
+                for key, found in pool.map(_run_job, crop_jobs.items()):
+                    phase1_words[key] = found
+
+        # Phase 2: shades fallback only for controls still lacking a >90 reading.
+        shade_jobs = {}
+        per_control_shade = {}
+        per_control_words = {}
+        for control in eligible_controls:
+            cid = control['id']
+            point, radius = np.asarray(control['pixel']), control['radiusPx']
+            refs, needs_fallback = per_control_phase1[cid]
+            words = global_words.copy()
+            for key, mode in refs:
+                found = phase1_words.get(key, ())
+                if mode == 'multi85':
+                    words += [w for w in found if len(w['label']) > 1 and w['confidence'] >= 85]
+                else:
+                    words += found
+            per_control_words[cid] = words
+            if needs_fallback and shades is not None and not any(w['confidence'] > 90 and _own_for(control, point, radius, w) for w in words):
+                seen_shade = set()
+                srefs = []
+                for mask in stroke_masks:
+                    for left, top, right, bottom in glyph_rows(mask, point, radius)[:3]:
+                        box_key = (left, top, right, bottom)
+                        if box_key in seen_shade:
+                            continue
+                        seen_shade.add(box_key)
+                        l0, t0 = max(0, left-3), max(0, top-3)
+                        crop = shades[t0:bottom+3, l0:right+3]
+                        scale = 64/max(1, bottom-t0-3)
+                        skey = ('shade', l0, t0, right+3, bottom+3, round(float(scale), 3))
+                        if skey not in shade_jobs:
+                            shade_jobs[skey] = (crop, (l0, t0), scale, 7, 1.2)
+                        srefs.append(skey)
+                if srefs:
+                    per_control_shade[cid] = srefs
+
+        if shade_jobs:
+            with ThreadPoolExecutor(max_workers=min(workers, len(shade_jobs))) as pool:
+                shade_out = dict(pool.map(_run_job, shade_jobs.items()))
+            for cid, srefs in per_control_shade.items():
+                for skey in srefs:
+                    per_control_words[cid] += shade_out.get(skey, ())
+
+        results = []
+        for control in eligible_controls:
+            cid = control['id']
+            point, radius = np.asarray(control['pixel']), control['radiusPx']
+            options = []
+            for word in per_control_words[cid]:
+                dist = np.linalg.norm(word['center']-point)
+                if dist > radius*4.8 or not _own_for(control, point, radius, word):
+                    continue
+                score = (100-word['confidence'])/8+dist/max(1, radius)
+                options.append((score, word['label'], word['confidence'], word['box']))
+            if any(len(option[1]) > 1 for option in options):
+                options = [option for option in options if len(option[1]) > 1]
+            results.append((cid, options))
     else:
         results = [read_one(c) for c in eligible_controls]
+    readings = {}
     by_id = {c['id']: c for c in eligible_controls}
     for cid, options in results:
         if options:
