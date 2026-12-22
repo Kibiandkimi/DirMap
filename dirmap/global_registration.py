@@ -561,20 +561,40 @@ def search(layers, footprint, reference, scales, angles, keep=6, coarse=16, coar
     for scale in scales[::2]:
         bands.setdefault(_cell(scale*diagonal, coarse_cells), []).append(scale)
     sweep, channels = [], set()
+    # Sweep all coarse scale bands concurrently on multi-core nodes instead of
+    # creating a separate pool per band (fixes low parallelism on 6-band sweeps).
+    band_items = []
     for cell, members in sorted(bands.items()):
         rasters, origin = reference_rasters(reference, cell)
         rasters = {kind: raster for kind, raster in rasters.items() if usable(kind)}
         if rasters:
             channels |= set(rasters)
-            sweep += _correlate(layers, footprint, rasters, origin, cell, [(s, a) for s in members for a in angles[::2]])
+            band_items.append((cell, rasters, origin, [(s, a) for s in members for a in angles[::2]]))
+    parent_memo = _memo(reference)
+    workers = _fft_workers(16)
+    sweep = []
+    if workers > 1 and len(band_items) > 1:
+        per_band_w = max(1, workers//min(len(band_items), 4))
+        def _sweep_band(item):
+            cell, rasters, origin, poses = item
+            prev_memo = getattr(_LOCAL, 'memo', None)
+            _LOCAL.memo = parent_memo
+            try:
+                return _correlate(layers, footprint, rasters, origin, cell, poses, max_workers=per_band_w)
+            finally:
+                _LOCAL.memo = prev_memo
+        with _single_thread_cv2(True), ThreadPoolExecutor(max_workers=min(4, len(band_items))) as pool:
+            for hits in pool.map(_sweep_band, band_items):
+                sweep.extend(hits)
+    else:
+        for cell, rasters, origin, poses in band_items:
+            sweep += _correlate(layers, footprint, rasters, origin, cell, poses)
     if not sweep:
         raise NoEvidence('参照与原图没有共同的建筑、水体或道路可供搜索')
     # A near-true sweep peak can lie within a tenth of the sheet of a
     # stronger peak at a quite different scale; merged into it, it would
     # never be refined at its own scale.
     top_peaks = _distinct(sweep, footprint, coarse, scale_window=SCALE_STEP**2)
-    parent_memo = _memo(reference)
-    workers = _fft_workers(16)
 
     def _refine_peak(item):
         _, scale, angle, matrix = item
@@ -1511,16 +1531,16 @@ def detailed_choose(attempts, layers, footprint, reference, *, preferred=(), sea
     return reg, quality
 
 
-def register(image, cartography, result, reference, *, angles=NORTH_UP_DEG, attempts=4, established=(), prepared_hints=None, allow_turned=True):
+def register(image, cartography, result, reference, *, angles=NORTH_UP_DEG, attempts=4, established=(), prepared_hints=None, allow_turned=True, stop_before_expand=None):
     """Search and validate poses, expanding image evidence only on refusal."""
     if not reference:
         raise NoEvidence('场地没有可比对的地理参照')
     with memoised(reference):
         return _register(image, cartography, result, reference, angles=angles, attempts=attempts, established=established,
-                         prepared_hints=prepared_hints, allow_turned=allow_turned)
+                         prepared_hints=prepared_hints, allow_turned=allow_turned, stop_before_expand=stop_before_expand)
 
 
-def _register(image, cartography, result, reference, *, angles, attempts, established, prepared_hints, allow_turned=True):
+def _register(image, cartography, result, reference, *, angles, attempts, established, prepared_hints, allow_turned=True, stop_before_expand=None):
     from .registration_hints import prepare_scale_hints, printed_words, scale_bar, without_text
     if prepared_hints is None:
         cartography, result, prepared_hints = prepare_scale_hints(cartography, result)
@@ -1624,6 +1644,8 @@ def _register(image, cartography, result, reference, *, angles, attempts, establ
                     'scaleBar': {**hint, 'used': restricted} if hint else None}
                 return reg, quality
             if not expanded:
+                if stop_before_expand is not None and stop_before_expand():
+                    raise ValueError(refusal)
                 expanded = True
                 words = printed_words(cartography)
                 # Detailed text OCR may recover a ruler whose edges were

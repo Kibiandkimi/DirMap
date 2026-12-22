@@ -97,20 +97,40 @@ def _run_job_subprocess_entry(spec_path):
         state = store.get_state(asset_id)
 
         # Pack only derived artifacts + updated state.json + newly written plan/comparison JSONs.
+        # Artifacts (PNG/JPG/NPZ/ZIP) are already compressed, so skip outer gzip CPU overhead;
+        # transcode large display rasters (overlay.png, place-*.png, working.jpg) to compact WebP
+        # (~3-8x smaller over slow uplinks) and omit terrain.png (reconstructed from blocked.png on server).
+        import cv2
+        webp_transport = {'overlay.png': 88, 'working.jpg': 86, **{p: 86 for p in store.PLACE_PREVIEWS}}
         buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode='w:gz', compresslevel=1) as archive:
+        with tarfile.open(fileobj=buf, mode='w:') as archive:
             if state is not None:
                 state_bytes = json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
                 info = tarfile.TarInfo('state.json')
                 info.size = len(state_bytes)
                 archive.addfile(info, io.BytesIO(state_bytes))
                 if job['kind'] in ('process', 'terrain', 'anchors', 'place'):
-                    for name, rel in (state.get('artifacts') or {}).items():
+                    artifacts_map = state.get('artifacts') or {}
+                    has_blocked = 'blocked.png' in artifacts_map and (proj_dir/artifacts_map['blocked.png']).is_file()
+                    for name, rel in artifacts_map.items():
                         if name not in store.ARTIFACT_NAMES:
                             continue
+                        if name == 'terrain.png' and has_blocked:
+                            continue
                         src = proj_dir/rel
-                        if src.is_file():
-                            archive.add(str(src), arcname=f'artifacts/{name}')
+                        if not src.is_file():
+                            continue
+                        if name in webp_transport and src.stat().st_size > 256*1024:
+                            img = cv2.imread(str(src), cv2.IMREAD_UNCHANGED if name.endswith('.png') else cv2.IMREAD_COLOR)
+                            if img is not None:
+                                ok, enc = cv2.imencode('.webp', img, [cv2.IMWRITE_WEBP_QUALITY, webp_transport[name]])
+                                if ok and len(enc) < src.stat().st_size * 0.78:
+                                    wb = enc.tobytes()
+                                    w_info = tarfile.TarInfo(f'artifacts_webp/{name}')
+                                    w_info.size = len(wb)
+                                    archive.addfile(w_info, io.BytesIO(wb))
+                                    continue
+                        archive.add(str(src), arcname=f'artifacts/{name}')
             for item in proj_dir.iterdir():
                 if not item.is_file():
                     continue

@@ -1240,7 +1240,7 @@ def save_analysis(result, directory):
     def _write_terrain_npz():
         arrays = {'costs': result['costs'], **result.get('semantics', {})}
         with zipfile.ZipFile(directory/'terrain.npz', 'w', compression=zipfile.ZIP_DEFLATED,
-                             compresslevel=1, allowZip64=True) as archive:
+                             compresslevel=6, allowZip64=True) as archive:
             for name, array in arrays.items():
                 with archive.open(name+'.npy', 'w', force_zip64=True) as entry:
                     np.lib.format.write_array(entry, np.asanyarray(array), allow_pickle=False)

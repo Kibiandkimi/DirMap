@@ -296,13 +296,25 @@ def printed_paths(image, max_side=1400, *, diagnostics=None, crop_margins=True, 
 
 
 def sample_line(points, step=8.):
-    points = np.asarray(points, float)
-    result = []
-    for a, b in zip(points[:-1], points[1:]):
-        length = np.linalg.norm(b-a)
-        count = max(1, math.ceil(length/step))
-        result.extend(a+(b-a)*np.arange(count)[:, None]/count)
-    return np.array([*result, points[-1]])
+    points = np.asarray(points, float).reshape(-1, 2)
+    if len(points) < 2:
+        return points.copy()
+    a = points[:-1]
+    diffs = points[1:]-a
+    lengths = np.hypot(diffs[:, 0], diffs[:, 1])
+    counts = np.maximum(1, np.ceil(lengths/step).astype(np.int64))
+    total = int(counts.sum())
+    seg_idx = np.repeat(np.arange(len(counts)), counts)
+    starts = np.empty(len(counts), dtype=np.int64)
+    starts[0] = 0
+    if len(counts) > 1:
+        np.cumsum(counts[:-1], out=starts[1:])
+    local_i = np.arange(total, dtype=np.float64)-np.repeat(starts, counts)
+    frac = local_i/np.repeat(counts, counts)
+    out = np.empty((total+1, 2), dtype=np.float64)
+    out[:-1] = a[seg_idx]+diffs[seg_idx]*frac[:, None]
+    out[-1] = points[-1]
+    return out
 
 
 def matrix_of(parameters):

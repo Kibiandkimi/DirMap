@@ -188,19 +188,32 @@ def test_commit_security_pax_limit_hashes_and_stale_fail_isolation(tmp_path, mon
     with pytest.raises(ValueError):
         cluster.commit_remote_result(q, r2['id'], 'w-1', t2, {}, evil_buf.getvalue())
 
-    # Valid commit for attempt 2 succeeds cleanly!
+    # Valid commit for attempt 2 succeeds cleanly (including WebP overlay transport & terrain.png reconstruction)!
+    import cv2, numpy as np
     v3 = {**saved, 'version': 3}
     good_buf = io.BytesIO()
-    with tarfile.open(fileobj=good_buf, mode='w:gz') as tar:
+    with tarfile.open(fileobj=good_buf, mode='w:') as tar:
         sb = json.dumps(v3).encode('utf-8')
         si = tarfile.TarInfo('state.json'); si.size = len(sb)
         tar.addfile(si, io.BytesIO(sb))
-        ob = b'\x89PNG\r\n\x1a\nfake'
-        oi = tarfile.TarInfo('artifacts/overlay.png'); oi.size = len(ob)
-        tar.addfile(oi, io.BytesIO(ob))
+        ov = np.zeros((32, 32, 4), dtype=np.uint8)
+        ov[:, :, :] = (40, 180, 220, 255)
+        ok, webp_ov = cv2.imencode('.webp', ov, [cv2.IMWRITE_WEBP_QUALITY, 88])
+        assert ok
+        oi = tarfile.TarInfo('artifacts_webp/overlay.png'); oi.size = len(webp_ov)
+        tar.addfile(oi, io.BytesIO(webp_ov.tobytes()))
+        blocked = np.zeros((32, 32), dtype=np.uint8)
+        blocked[4:12, 4:12] = 255
+        ok, png_b = cv2.imencode('.png', blocked)
+        assert ok
+        bi = tarfile.TarInfo('artifacts/blocked.png'); bi.size = len(png_b)
+        tar.addfile(bi, io.BytesIO(png_b.tobytes()))
     assert cluster.commit_remote_result(q, r2['id'], 'w-1', t2, v3, good_buf.getvalue())['ok'] is True
     assert store.get_state(asset['id'])['version'] == 3
-    assert store.artifact_path(store.get_state(asset['id']), 'overlay.png').is_file()
+    ov_path = store.artifact_path(store.get_state(asset['id']), 'overlay.png')
+    assert ov_path.is_file() and ov_path.read_bytes().startswith(b'\x89PNG')
+    tp_path = store.artifact_path(store.get_state(asset['id']), 'terrain.png')
+    assert tp_path.is_file() and tp_path.read_bytes().startswith(b'\x89PNG')
 
     # 5. Verify server-side reconciliation of already-committed recovered job!
     rec_sub = q.submit('anchors', asset['id'], {'version': 3}, {'implementation': service.implementation_signature()})

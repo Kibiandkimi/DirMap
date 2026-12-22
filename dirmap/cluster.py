@@ -341,12 +341,38 @@ def commit_remote_result(queue, job_id, worker_id, lease_token, result_payload, 
                             with archive.extractfile(member) as src, dest.open('xb') as dst:
                                 dst.write(src.read())
                             has_artifacts = True
+                        elif (len(pure.parts) == 2 and pure.parts[0] == 'artifacts_webp'
+                              and pure.parts[1] in store.ARTIFACT_NAMES and pure.parts[1].endswith(('.png', '.jpg'))):
+                            # Display rasters (overlay.png, place-*.png, working.jpg) are transported
+                            # as compact WebP over slow uplinks and decoded cleanly on commit.
+                            import cv2
+                            import numpy as np
+                            with archive.extractfile(member) as src:
+                                raw_webp = src.read()
+                            arr = np.frombuffer(raw_webp, dtype=np.uint8)
+                            decoded = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED if pure.parts[1].endswith('.png') else cv2.IMREAD_COLOR)
+                            if decoded is None:
+                                raise ValueError(f'无法解码回传叠层：{pure.parts[1]}')
+                            dest = stage_dir/pure.parts[1]
+                            params = [cv2.IMWRITE_PNG_COMPRESSION, 3] if pure.parts[1].endswith('.png') else [cv2.IMWRITE_JPEG_QUALITY, 90]
+                            if not cv2.imwrite(str(dest), decoded, params):
+                                raise ValueError(f'无法写入回传叠层：{pure.parts[1]}')
+                            has_artifacts = True
                         elif len(pure.parts) == 2 and pure.parts[0] == 'extras' and _PLAN_FILE.fullmatch(pure.parts[1]):
                             dest = extras_dir/pure.parts[1]
                             with archive.extractfile(member) as src, dest.open('xb') as dst:
                                 dst.write(src.read())
                         else:
                             raise ValueError(f'回传产物包含不允许的文件：{member.name}')
+            if has_artifacts and (stage_dir/'blocked.png').is_file() and not (stage_dir/'terrain.png').is_file():
+                # Reconstruct terrain.png deterministically from blocked.png to save upload bytes.
+                import cv2
+                import numpy as np
+                blocked = cv2.imread(str(stage_dir/'blocked.png'), cv2.IMREAD_GRAYSCALE)
+                if blocked is not None:
+                    overlay = np.zeros((*blocked.shape, 4), np.uint8)
+                    overlay[blocked > 0] = [67, 66, 221, 125]
+                    cv2.imwrite(str(stage_dir/'terrain.png'), overlay, [cv2.IMWRITE_PNG_COMPRESSION, 3])
 
             final_result = result_payload
             with store.LOCK:

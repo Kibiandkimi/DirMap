@@ -344,7 +344,7 @@ def refresh_terrain(asset_id, expected_version=None, progress=lambda p, m: None,
     return state
 
 
-def geographic_registration(image, result, reference, places=None):
+def geographic_registration(image, result, reference, places=None, *, fast_fallback=None):
     """Register a recognised sheet to its place's OSM reference, or refuse.
 
     Seeded fits (a lake, a large roof, a park outline) are fast but can lock
@@ -357,10 +357,10 @@ def geographic_registration(image, result, reference, places=None):
     teacher to choose from.
     """
     with global_registration.memoised(reference):
-        return _geographic_registration(image, result, reference, places)
+        return _geographic_registration(image, result, reference, places, fast_fallback=fast_fallback)
 
 
-def _geographic_registration(image, result, reference, places):
+def _geographic_registration(image, result, reference, places, *, fast_fallback=None):
     failures = []
     cartography = cartographic_image(image, result['sheetPhotos'])
     if result.get('cartographicMask') is not None:
@@ -449,7 +449,8 @@ def _geographic_registration(image, result, reference, places):
     try:
         reg, quality = global_registration.register(
             image, cartography, result, reference, established=established, prepared_hints=hints,
-            allow_turned=not bool(result.get('orientationConfirmed')))
+            allow_turned=not bool(result.get('orientationConfirmed')),
+            stop_before_expand=fast_fallback)
     except global_registration.NoEvidence as exc:
         # Nothing on the sheet can be compared with the place; only a
         # seeded result remains, as before the global check existed.
@@ -538,13 +539,87 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
         save_payload.clear()
         save_photos(image, photos_snapshot, directory)
         if need_working_jpg:
-            cv2.imwrite(str(directory/'working.jpg'), image, [cv2.IMWRITE_JPEG_QUALITY, 94])
+            cv2.imwrite(str(directory/'working.jpg'), image, [cv2.IMWRITE_JPEG_QUALITY, 88])
 
     frame = Frame.of(previous) if keep and previous.get('registration') else sites.frame(site)
     keep_registration = (keep and previous.get('registration') and
         (preserve_registration or (previous.get('quality') or {}).get('method') == 'reviewed_landmarks_mesh'
          or (previous.get('quality') or {}).get('method', '').startswith('manual')
          or (previous.get('quality') or {}).get('chosenPlace')))
+    bases = [] if keep_registration else [a for a in store.catalog() if a['id'] != asset_id and store.site_of(a) == site['id']]
+    pixels = [c['pixel'] for c in result['controls']]
+    carto_img = cartographic_image(image, result['sheetPhotos'])
+
+    # Pre-check cross-map SIFT against same-site registered base maps concurrently
+    # with geographic registration when photo-enhanced or when bases exist:
+    # - Direct geographic evidence still wins whenever the primary geographic pass succeeds.
+    # - If the primary geographic pass fails on a photographed sheet and a verified
+    #   same-site SIFT transfer already covers all controls with < 6 m error, stop
+    #   before expanding 5 expensive fallback palette hypotheses (~60s saved).
+    sift_candidates = []
+    sift_lock = threading.Lock()
+    sift_ready = threading.Event()
+    sift_pool = None
+    sift_future = None
+
+    def _run_sift_bases():
+        try:
+            eligible_bases = []
+            for base in bases:
+                base_state = store.get_state(base['id'])
+                if (not base_state or not base_state.get('registration')
+                        or base_state['quality'].get('baseAssetId') or Frame.of(base_state) != frame):
+                    continue
+                eligible_bases.append((base, base_state))
+            if not eligible_bases:
+                return
+
+            def _match_one(item):
+                base, base_state = item
+                same_pixels = (base_state['sourceHash'] == asset['sha256'] and
+                    (base_state['width'], base_state['height']) == (result['width'], result['height']) and
+                    (base_state.get('sourceImage') or {}).get('workingToSource') == image_info['workingToSource'])
+                if same_pixels:
+                    cand = Registration.from_dict(base_state['registration'])
+                    q = copy.deepcopy(base_state['quality'])
+                    q.update(method='same_image_registration', baseAssetId=base['id'], baseVersion=base_state['version'],
+                             baseSourceHash=base_state['sourceHash'], baseRegistrationHash=registration_stamp(base_state),
+                             inheritedGeographicP95M=base_state['quality'].get('p95ErrorM'),
+                             validationScope='原文件与工作像素坐标完全一致，继承本工作台已有配准与误差统计；仍需现场核对。')
+                    return (base, base_state, cand, q, True, None)
+                try:
+                    base_img = cartographic_image(read_working_image(base, base_state), base_state.get('sheetPhotos', []))
+                    cand, info = register_to_map(carto_img, base_img, Registration.from_dict(base_state['registration']),
+                                                 base['id'], base_state['quality'])
+                    return (base, base_state, cand, info, False, None)
+                except ValueError as exc:
+                    return (base, base_state, None, None, False, str(exc))
+
+            # Run SIFT matching across bases in parallel on multi-core nodes.
+            if (os.cpu_count() or 2) > 2 and len(eligible_bases) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(eligible_bases))) as bpool:
+                    out = list(bpool.map(_match_one, eligible_bases))
+            else:
+                out = [_match_one(item) for item in eligible_bases]
+            with sift_lock:
+                sift_candidates.extend(out)
+        finally:
+            sift_ready.set()
+
+    def _has_verified_sift_transfer():
+        if not bases:
+            return False
+        sift_ready.wait(timeout=15.0)
+        with sift_lock:
+            for _, _, cand, info, same_px, err in sift_candidates:
+                if err is not None or cand is None or info is None:
+                    continue
+                if same_px:
+                    return True
+                if info.get('p95ErrorM', 99.) < 6 and (not pixels or cand.forward(pixels)[1].all()):
+                    return True
+        return False
+
     io_pool = None
     io_future = None
     if not keep_registration and native.worker_threads(4) > 1 and (os.cpu_count() or 2) > 2:
@@ -552,6 +627,9 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
         io_future = io_pool.submit(_flush_analysis_io)
     else:
         _flush_analysis_io()
+    if not keep_registration and bases and photo_mode and (os.cpu_count() or 2) > 2:
+        sift_pool = ThreadPoolExecutor(max_workers=1)
+        sift_future = sift_pool.submit(_run_sift_bases)
     reg, quality = None, None
     failures, places = [], []
     # Local metres of a kept fit stay in the frame they were measured in.
@@ -561,7 +639,9 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
             reg, quality = Registration.from_dict(previous['registration']), copy.deepcopy(previous['quality'])
         else:
             try:
-                reg, quality, failures = geographic_registration(image, result, sites.reference(site['id'], frame), places)
+                reg, quality, failures = geographic_registration(
+                    image, result, sites.reference(site['id'], frame), places,
+                    fast_fallback=_has_verified_sift_transfer if sift_future is not None else None)
             except ValueError as exc:
                 failures.append(str(exc))
     finally:
@@ -569,14 +649,17 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
             io_future.result()
         if io_pool is not None:
             io_pool.shutdown(wait=True)
+        if sift_future is not None:
+            sift_future.result()
+        if sift_pool is not None:
+            sift_pool.shutdown(wait=True)
     result.pop('cartographicMask', None)
     result.pop('orientationConfirmed', None)
     # Prefer direct geographic evidence. A low-resolution copy may inherit
     # more reliable detail from a higher-resolution source of the same map.
-    bases = [] if keep_registration else [a for a in store.catalog() if a['id'] != asset_id and store.site_of(a) == site['id']]
-    pixels = [c['pixel'] for c in result['controls']]
     incomplete_coverage = reg is None or not reg.forward(pixels)[1].all()
     geographic_quality = quality
+    precomputed_sift = {base['id']: item for item in sift_candidates for base in (item[0],)}
     for base in bases:
         state = store.get_state(base['id'])
         if not state or not state.get('registration') or state['quality'].get('baseAssetId') or Frame.of(state) != frame:
@@ -604,9 +687,15 @@ def _process_asset(asset_id, progress, directory, previous, operation_id=None, p
                         validationScope='原文件与工作像素坐标完全一致，继承本工作台已有配准与误差统计；仍需现场核对。')
                     if reg.forward(pixels)[1].all():
                         break
-            candidate, info = register_to_map(cartographic_image(image, result['sheetPhotos']),
-                                               cartographic_image(read_working_image(base, state), state.get('sheetPhotos', [])), Registration.from_dict(state['registration']),
-                                               base['id'], state['quality'])
+            cached_sift = precomputed_sift.get(base['id'])
+            if cached_sift is not None and not cached_sift[4]:
+                if cached_sift[5] is not None:
+                    raise ValueError(cached_sift[5])
+                candidate, info = cached_sift[2], cached_sift[3]
+            else:
+                candidate, info = register_to_map(carto_img,
+                                                   cartographic_image(read_working_image(base, state), state.get('sheetPhotos', [])), Registration.from_dict(state['registration']),
+                                                   base['id'], state['quality'])
             candidate, info = extend_transfer_boundary(candidate, info, geographic_quality)
             old_coverage = int(reg.forward(pixels)[1].sum()) if reg else 0
             new_coverage = int(candidate.forward(pixels)[1].sum())
