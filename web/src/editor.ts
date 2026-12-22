@@ -1,14 +1,19 @@
-import { escapeHtml, type Approach, type ApproachChoice, type Control, type MapState, type Pixel, type Portal, type Surface, type TerrainEdit } from './types';
+import { escapeHtml, type Approach, type ApproachChoice, type Control, type MapState, type Pixel, type Portal, type SheetPhoto, type Surface, type TerrainEdit } from './types';
 import { ImageViewport } from './image-viewport';
+import { loadAssetUrl, loadCachedImage, mapAssetKey, mapImageUrl, peekAssetUrl, peekCachedImage } from './asset-cache';
 import { mapAssetUrl } from './workbench';
-import { showSheetPhotos } from './sheet-photos';
+import { showSheetPhotos, type SheetPhotoSource } from './sheet-photos';
 
 type Mode = 'inspect' | 'control' | 'approach' | 'open' | 'close' | 'anchor' | 'portal' | 'field';
 export class PixelEditor {
   private dialog = document.createElement('dialog');
   private canvas!: HTMLCanvasElement;
-  private image = new Image();
-  private terrain = new Image();
+  private image: HTMLImageElement | null = null;
+  private imageLoading = false;
+  private terrain: HTMLImageElement | null = null;
+  private terrainLoading = false;
+  private renderedPhotoKey: string | null = null;
+  private photoRenderGen = 0;
   private controls: Control[];
   private edits: TerrainEdit[];
   private surfaces: Surface[];
@@ -81,14 +86,32 @@ export class PixelEditor {
     this.dialog.querySelector<HTMLButtonElement>('#confirm-point')!.onclick = () => this.confirmPoint();
     this.dialog.querySelector<HTMLButtonElement>('#cancel-point')!.onclick = () => { this.pendingPixel = null; this.renderPick(); this.draw(); };
     this.dialog.querySelector<HTMLButtonElement>('#undo-edit')!.onclick = () => { const previous = this.history.pop(); if (previous) { this.controls = previous.controls; this.edits = previous.edits; this.surfaces = previous.surfaces; this.portals = previous.portals; this.renderLayers(); this.draw(); this.selection(); } };
-    this.dialog.querySelector<HTMLInputElement>('#editor-terrain')!.onchange = event => { this.showTerrain = (event.target as HTMLInputElement).checked; this.draw(); };
+    this.dialog.querySelector<HTMLInputElement>('#editor-terrain')!.onchange = event => {
+      this.showTerrain = (event.target as HTMLInputElement).checked;
+      if (this.showTerrain) this.loadTerrain();
+      this.draw();
+    };
     const stairToggle = this.dialog.querySelector<HTMLInputElement>('#editor-stairs');
     if (stairToggle) stairToggle.onchange = () => { this.showStairs = stairToggle.checked; this.draw(); };
-    const source = this.state.sourceImage;
-    const transformed = source && (source.resized || source.exifOrientation !== 1 || !!source.autoRotationDeg || !!source.photoEnhanced || !!source.sourceFormat);
-    this.image.onload = () => this.draw();
-    this.image.src = mapAssetUrl(this.state, transformed ? 'working.jpg' : 'original', !!transformed);
-    this.terrain.onload = () => this.draw(); this.terrain.src = mapAssetUrl(this.state, 'terrain.png');
+    const imageKey = mapAssetKey(this.state, 'working.jpg');
+    const cachedImage = peekCachedImage(imageKey);
+    if (cachedImage) {
+      this.image = cachedImage;
+      this.imageLoading = false;
+    } else {
+      this.imageLoading = true;
+      void loadCachedImage(imageKey, mapImageUrl(this.state, 'working.jpg')).then(image => {
+        this.imageLoading = false;
+        if (!this.dialog.isConnected) return;
+        this.image = image;
+        this.hint();
+        this.draw();
+      }, () => {
+        this.imageLoading = false;
+        if (!this.dialog.isConnected) return;
+        this.dialog.querySelector('#editor-hint')!.textContent = '原图加载失败，请关闭后重试。';
+      });
+    }
     this.dialog.querySelector<HTMLButtonElement>('#save-edits')!.onclick = async () => {
       const button = this.dialog.querySelector<HTMLButtonElement>('#save-edits')!; button.disabled = true;
       try { await this.onSave(this.controls, this.edits, this.surfaces, this.portals); this.close(); }
@@ -97,6 +120,20 @@ export class PixelEditor {
     this.renderLayers(); this.hint(); this.selection(); this.renderPick();
     const focus = this.controls.find(c => c.id === selected);
     if (focus) this.viewport.focus(focus.pixel, focus.radiusPx*3.8);
+    else if (this.image) this.draw();
+  }
+  private loadTerrain() {
+    if (this.terrain || this.terrainLoading) return;
+    const key = mapAssetKey(this.state, 'terrain.png');
+    const cached = peekCachedImage(key);
+    if (cached) { this.terrain = cached; return; }
+    this.terrainLoading = true;
+    void loadCachedImage(key, mapAssetUrl(this.state, 'terrain.png')).then(image => {
+      this.terrainLoading = false;
+      if (!this.dialog.isConnected) return;
+      this.terrain = image;
+      if (this.showTerrain) this.draw();
+    }, () => { this.terrainLoading = false; });
   }
   private remember() { this.history.push({ controls: structuredClone(this.controls), edits: structuredClone(this.edits), surfaces: structuredClone(this.surfaces), portals: structuredClone(this.portals) }); }
   private catalogue(): Surface[] { return [{ id: 'ground', label: '地面', level: 0, accepted: true }, ...this.surfaces]; }
@@ -214,7 +251,8 @@ export class PixelEditor {
   }
   private hint() {
     const messages: Record<Mode, string> = { inspect: '点击圈心或入口选择对象。', control: '点选新增目标的位置，再确认。', approach: '点选实际可以到访的位置，再确认；保留原圈心。', open: '沿当前层级可行走的区域描画；“移动地图”可拖动视野。', close: '沿当前层级的禁行线描画；“移动地图”可拖动视野。', anchor: '点选原图中的建筑角或路口，确认后再到标准地图选同一位置。', field: '点选刚才采集定位时所站位置的原图对应点，核对标记后确认。', portal: '在层级设置中选择另一层，再点选入口位置并确认。' };
-    this.dialog.querySelector('#editor-hint')!.textContent = this.panOnly ? '移动模式：拖动原图；滚轮或双指缩放。再次点击“移动地图”继续编辑。' : `${messages[this.mode]}${['open', 'close'].includes(this.mode) ? '' : '拖动可平移；'}滚轮或双指可缩放。`;
+    const base = this.panOnly ? '移动模式：拖动原图；滚轮或双指缩放。再次点击“移动地图”继续编辑。' : `${messages[this.mode]}${['open', 'close'].includes(this.mode) ? '' : '拖动可平移；'}滚轮或双指可缩放。`;
+    this.dialog.querySelector('#editor-hint')!.textContent = this.imageLoading ? `正在加载原图… ${base}` : base;
     this.dialog.querySelector('#pan-image')!.setAttribute('aria-pressed', String(this.panOnly));
     this.canvas.style.cursor = this.panOnly ? 'grab' : 'crosshair';
   }
@@ -269,15 +307,41 @@ export class PixelEditor {
     const panel = this.dialog.querySelector<HTMLElement>('.editor-reference')!;
     panel.hidden = !photo;
     this.dialog.querySelector('.editor-map-area')!.classList.toggle('with-reference', !!photo);
-    if (!photo) { panel.replaceChildren(); return; }
-    const url = (p: { id: string }) => mapAssetUrl(this.state, `sheet-photos/${encodeURIComponent(p.id)}.jpg`);
-    panel.innerHTML = `<button type="button" class="editor-reference-card" aria-label="查看目标 ${escapeHtml(photo.label)} 的参考照片"><img src="${escapeHtml(url(photo))}" alt="目标 ${escapeHtml(photo.label)} 的原图参考照片"><span><strong>目标 ${escapeHtml(photo.label)}</strong><small>打卡参考 · 点开大图</small></span></button>`;
-    panel.querySelector('button')!.onclick = () => showSheetPhotos(photos, url, photo.controlId!);
+    if (!photo) {
+      this.renderedPhotoKey = null;
+      this.photoRenderGen++;
+      panel.replaceChildren();
+      return;
+    }
+    const photoKey = `${photo.id}|${photo.label ?? ''}|${photo.controlId ?? ''}`;
+    const photoSource: SheetPhotoSource = {
+      peek: (p: SheetPhoto) => peekAssetUrl(mapAssetKey(this.state, `sheet-photos/${encodeURIComponent(p.id)}.jpg`)),
+      load: (p: SheetPhoto) => {
+        const name = `sheet-photos/${encodeURIComponent(p.id)}.jpg`;
+        return loadAssetUrl(mapAssetKey(this.state, name), mapAssetUrl(this.state, name));
+      },
+    };
+    if (photoKey === this.renderedPhotoKey) {
+      const button = panel.querySelector('button');
+      if (button) button.onclick = () => showSheetPhotos(photos, photoSource, photo.controlId!);
+      return;
+    }
+    this.renderedPhotoKey = photoKey;
+    const gen = ++this.photoRenderGen;
+    const cachedSrc = photoSource.peek(photo);
+    panel.innerHTML = `<button type="button" class="editor-reference-card" aria-label="查看目标 ${escapeHtml(photo.label)} 的参考照片"><img ${cachedSrc ? `src="${escapeHtml(cachedSrc)}"` : ''} alt="目标 ${escapeHtml(photo.label)} 的原图参考照片"><span><strong>目标 ${escapeHtml(photo.label)}</strong><small>打卡参考 · 点开大图</small></span></button>`;
+    if (!cachedSrc) {
+      const img = panel.querySelector<HTMLImageElement>('img')!;
+      void photoSource.load(photo).then(src => {
+        if (gen === this.photoRenderGen && img.isConnected) img.src = src;
+      }, () => { /* keep card usable even if offline */ });
+    }
+    panel.querySelector('button')!.onclick = () => showSheetPhotos(photos, photoSource, photo.controlId!);
   }
   private draw() {
     const ctx = this.canvas.getContext('2d')!; ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    if (this.image.complete && this.image.naturalWidth) ctx.drawImage(this.image, 0, 0, this.state.width, this.state.height);
-    if (this.showTerrain && this.terrain.complete && this.terrain.naturalWidth) ctx.drawImage(this.terrain, 0, 0, this.state.width, this.state.height);
+    if (this.image && this.image.complete && this.image.naturalWidth) ctx.drawImage(this.image, 0, 0, this.state.width, this.state.height);
+    if (this.showTerrain && this.terrain && this.terrain.complete && this.terrain.naturalWidth) ctx.drawImage(this.terrain, 0, 0, this.state.width, this.state.height);
     if (this.showStairs) {
       for (const feature of this.state.terrainFeatures ?? []) {
         ctx.strokeStyle = feature.kind === 'stairs' ? '#bd7208' : '#287ac0'; ctx.fillStyle = feature.kind === 'stairs' ? '#efb84c55' : '#509adb22'; ctx.lineWidth = Math.max(2, this.state.width / 650);

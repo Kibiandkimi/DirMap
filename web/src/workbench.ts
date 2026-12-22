@@ -2,12 +2,18 @@ import type { AccountState, MapState } from './types';
 
 const CHANNEL = 'dirmap-account-change-v1';
 let current: string | null = null;
+const resetListeners = new Set<() => void>();
 
 export function accountScope(account: AccountState): string {
   return account.user ? `${account.user.id}:${account.user.ownsOriginalWorkbench ? 'original' : 'personal'}` : 'original-anonymous';
 }
 
-export function setWorkbench(account: AccountState) { current = accountScope(account); }
+export function onWorkbenchReset(listener: () => void) { resetListeners.add(listener); }
+export function setWorkbench(account: AccountState) {
+  const next = accountScope(account);
+  if (current !== null && current !== next) { for (const listener of resetListeners) listener(); }
+  current = next;
+}
 export function workbenchScope() { return current; }
 export function workbenchKey(name: string) {
   if (current === null) throw new Error('工作台尚未初始化');

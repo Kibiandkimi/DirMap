@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
-from . import accounts, cluster, groups, photos, service, store, layers, memory, printing, progress, field_checks, sites, elevation, elevation_render, live_elevation, sheet, contours
+from . import accounts, cluster, groups, images, photos, service, store, layers, memory, printing, progress, field_checks, sites, elevation, elevation_render, live_elevation, sheet, contours
 from . import legend as legend_rules
 from .geometry import Frame
 from .graph import ROUTING_SCHEMA
@@ -947,8 +947,11 @@ def label_sheet_photo(asset_id: str, photo_id: str, patch: PhotoLabelPatch):
         return state
 
 
+WEBP_ARTIFACTS = {'overlay.png', 'working.jpg', *store.PLACE_PREVIEWS}
+
+
 @app.get('/assets/maps/{asset_id}/{artifact}')
-def artifact(asset_id: str, artifact: str, v: int | None = None):
+def artifact(asset_id: str, artifact: str, v: int | None = None, fmt: Literal['webp'] | None = None):
     if artifact not in ('overlay.png', 'terrain.png', 'terrain-warp.png', 'blocked.png', 'working.jpg', *store.PLACE_PREVIEWS):
         raise HTTPException(404)
     state = store.get_state(asset_id)
@@ -964,6 +967,10 @@ def artifact(asset_id: str, artifact: str, v: int | None = None):
         path = Path(store.get_asset(asset_id)['path'])
     if path is None or not path.exists():
         raise HTTPException(404)
+    if fmt == 'webp' and artifact in WEBP_ARTIFACTS:
+        converted = images.webp_variant(path)
+        if converted is not None:
+            return FileResponse(converted, media_type='image/webp', headers={'Cache-Control': 'no-cache'})
     return FileResponse(path, headers={'Cache-Control': 'no-cache'})
 
 
@@ -1634,9 +1641,14 @@ def release_reference(release_id: str):
 
 
 @app.get('/api/releases/{release_id}/overlay.png')
-def release_overlay(release_id: str):
+def release_overlay(release_id: str, fmt: Literal['webp'] | None = None):
     load_release(release_id)
-    return FileResponse(store.DATA/'releases'/release_id/'overlay.png', headers={'Cache-Control': 'public, max-age=31536000, immutable'})
+    path = store.DATA/'releases'/release_id/'overlay.png'
+    if fmt == 'webp':
+        converted = images.webp_variant(path)
+        if converted is not None:
+            return FileResponse(converted, media_type='image/webp', headers={'Cache-Control': 'public, max-age=31536000, immutable'})
+    return FileResponse(path, headers={'Cache-Control': 'public, max-age=31536000, immutable'})
 
 
 @app.get('/api/releases/{release_id}/sheet-photos/{photo_id}.jpg')

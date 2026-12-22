@@ -1,15 +1,22 @@
 """Bounded image decoding with an explicit working-pixel coordinate frame."""
+import hashlib
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
+import threading
+import uuid
 
 import cv2
 import numpy as np
 
 MAX_SOURCE_PIXELS = 200_000_000
 MAX_WORKING_SIDE = 4096
+WEBP_MIN_BYTES = 16 * 1024
+WEBP_CACHE_LIMIT = 64
+_WEBP_LOCK = threading.Lock()
+_HEIF_REGISTERED = False
 
 
 def _decode_heif(path):
@@ -174,3 +181,74 @@ def read_map_image(path, target_size=None, extra_rotation=0):
     if extra_rotation:
         info['autoRotationDeg'] = extra_rotation
     return image, info
+
+
+def _is_webp_file(path):
+    try:
+        with Path(path).open('rb') as stream:
+            head = stream.read(12)
+        return len(head) == 12 and head[:4] == b'RIFF' and head[8:12] == b'WEBP'
+    except OSError:
+        return False
+
+
+def webp_variant(path, quality=82, cache_dir=None):
+    """Return a cached WebP derivative when it materially shrinks a display image.
+
+    Returns None when the source is already small/WebP, cannot be encoded, or
+    does not compress meaningfully smaller than the original file.
+    """
+    global _HEIF_REGISTERED
+    source = Path(path)
+    try:
+        stat = source.stat()
+    except OSError:
+        return None
+    if stat.st_size < WEBP_MIN_BYTES or _is_webp_file(source):
+        return None
+    if cache_dir is None:
+        from . import graph_cache
+        cache_dir = graph_cache.directory().parent/'webp-cache'
+    cache_dir = Path(cache_dir)
+    digest = hashlib.sha256(f'{source.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:q{quality}:m2'.encode()).hexdigest()
+    cached = cache_dir/f'{digest}.webp'
+    if cached.is_file():
+        return cached if cached.stat().st_size > 0 else None
+    with _WEBP_LOCK:
+        if cached.is_file():
+            return cached if cached.stat().st_size > 0 else None
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        temporary = cache_dir/f'{digest}.{uuid.uuid4().hex}.tmp'
+        try:
+            from PIL import Image, ImageOps
+            if not _HEIF_REGISTERED:
+                _HEIF_REGISTERED = True
+                try:
+                    import pillow_heif  # type: ignore
+                    pillow_heif.register_heif_opener()
+                except Exception:
+                    pass
+            with Image.open(source) as raw:
+                if raw.width * raw.height > MAX_SOURCE_PIXELS:
+                    return None
+                oriented = ImageOps.exif_transpose(raw)
+                if oriented.mode not in ('RGB', 'RGBA'):
+                    has_alpha = 'A' in oriented.getbands() or 'transparency' in oriented.info
+                    oriented = oriented.convert('RGBA' if has_alpha else 'RGB')
+                oriented.save(temporary, format='WEBP', quality=quality, method=2)
+            if temporary.stat().st_size < stat.st_size * 0.92:
+                temporary.replace(cached)
+                result = cached
+            else:
+                sentinel = cache_dir/f'{digest}.{uuid.uuid4().hex}.skip'
+                sentinel.write_bytes(b'')
+                sentinel.replace(cached)
+                result = None
+            for old in sorted(cache_dir.glob('*.webp'), key=lambda p: p.stat().st_mtime, reverse=True)[WEBP_CACHE_LIMIT:]:
+                old.unlink(missing_ok=True)
+            return result
+        except Exception:
+            return None
+        finally:
+            temporary.unlink(missing_ok=True)
+

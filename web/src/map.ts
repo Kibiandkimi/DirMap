@@ -18,6 +18,7 @@ import { ScaleLine, defaults } from 'ol/control.js';
 import type { Anchor, Approach, Control, MapState, Pixel, Route, Surface } from './types';
 import type { HeadingSample } from './heading';
 import { routeArrows } from './route-arrows';
+import { cachedImageLoadFunction, mapAssetKey, mapImageUrl, releaseOverlayUrl } from './asset-cache';
 import { mapAssetUrl } from './workbench';
 
 export const teamColors = ['#ec693f', '#416edb', '#9370ca', '#159386', '#bb8426', '#d95492', '#56974e', '#a5513f', '#54869f', '#887760'];
@@ -63,10 +64,14 @@ export class CampusMap {
   private position: { point: number[]; fresh: boolean } | null = null;
   private walking = false;
   private overlays: ImageLayer<ImageStatic>[] = [];
+  private overlayKeys: string[] = [];
   private terrain: ImageLayer<ImageStatic> | null = null;
+  private terrainKey = '';
   private legendClass: ImageLayer<ImageStatic> | null = null;
+  private legendClassKey = '';
   private elevation: ImageLayer<ImageStatic>[] = [];
   private placePreview: ImageLayer<ImageStatic> | null = null;
+  private placePreviewKey = '';
   private elevationKey = '';
   map: Map;
   onClick: (lnglat: Pixel, controlId: string | null) => void = () => {};
@@ -119,23 +124,64 @@ export class CampusMap {
     }
   }
   setOverlays(states: MapState[], opacity: number, activeId: string) {
+    const ordered = [...states]
+      .filter(state => state.extent && state.registration && !state.registrationStale)
+      .sort((a, b) => Number(a.assetId === activeId) - Number(b.assetId === activeId));
+    const nextKeys = ordered.map(state => mapAssetKey(state, 'overlay.png'));
+    if (nextKeys.length === this.overlayKeys.length && nextKeys.every((key, i) => key === this.overlayKeys[i])) {
+      ordered.forEach((state, i) => {
+        this.overlays[i].setOpacity(state.assetId === activeId ? opacity : opacity * .6);
+        this.overlays[i].setVisible(!this.placePreview);
+      });
+      return;
+    }
+    const existing = new globalThis.Map<string, ImageLayer<ImageStatic>>(this.overlayKeys.map((key, i) => [key, this.overlays[i]] as const));
     for (const layer of this.overlays) this.map.removeLayer(layer);
     this.overlays = [];
-    for (const state of [...states].sort((a, b) => Number(a.assetId === activeId) - Number(b.assetId === activeId))) {
-      if (!state.extent || !state.registration || state.registrationStale) continue;
-      const layer = new ImageLayer({ source: new ImageStatic({ url: mapAssetUrl(state, 'overlay.png'), imageExtent: state.extent, projection: 'EPSG:3857' }),
-        opacity: state.assetId === activeId ? opacity : opacity * .6, zIndex: 10, visible: !this.placePreview });
-      this.overlays.push(layer); this.map.addLayer(layer);
-    }
+    this.overlayKeys = [];
+    ordered.forEach((state, i) => {
+      const key = nextKeys[i];
+      const targetOpacity = state.assetId === activeId ? opacity : opacity * .6;
+      const reused = existing.get(key);
+      const layer = reused ?? new ImageLayer({
+        source: new ImageStatic({
+          url: mapImageUrl(state, 'overlay.png'),
+          imageExtent: state.extent!,
+          projection: 'EPSG:3857',
+          imageLoadFunction: cachedImageLoadFunction(key),
+        }),
+        opacity: targetOpacity,
+        zIndex: 10,
+        visible: !this.placePreview,
+      });
+      if (reused) { layer.setOpacity(targetOpacity); layer.setVisible(!this.placePreview); }
+      this.overlays.push(layer); this.overlayKeys.push(key); this.map.addLayer(layer);
+    });
   }
   setReleaseOverlay(id: string, extent: number[], opacity: number) {
-    const layer = new ImageLayer({ source: new ImageStatic({ url: `/api/releases/${id}/overlay.png`, imageExtent: extent, projection: 'EPSG:3857' }), opacity, zIndex: 10 });
-    this.overlays.push(layer); this.map.addLayer(layer); this.fit(extent);
+    const layer = new ImageLayer({ source: new ImageStatic({ url: releaseOverlayUrl(id), imageExtent: extent, projection: 'EPSG:3857' }), opacity, zIndex: 10 });
+    this.overlays.push(layer); this.overlayKeys.push(`release:${id}`); this.map.addLayer(layer); this.fit(extent);
   }
   /** Compare one candidate with the reference without mixing in an older fit. */
-  setPlacePreview(url: string | null, extent: number[] = [], opacity = .6) {
+  setPlacePreview(url: string | null, extent: number[] = [], opacity = .6, cacheKey?: string) {
+    const nextKey = url ? (cacheKey ?? url) : '';
+    if (nextKey && nextKey === this.placePreviewKey && this.placePreview) {
+      this.placePreview.setOpacity(opacity);
+      this.fit(extent);
+      return;
+    }
     if (this.placePreview) this.map.removeLayer(this.placePreview);
-    this.placePreview = url ? new ImageLayer({ source: new ImageStatic({ url, imageExtent: extent, projection: 'EPSG:3857' }), opacity, zIndex: 12 }) : null;
+    this.placePreviewKey = nextKey;
+    this.placePreview = url ? new ImageLayer({
+      source: new ImageStatic({
+        url,
+        imageExtent: extent,
+        projection: 'EPSG:3857',
+        ...(cacheKey ? { imageLoadFunction: cachedImageLoadFunction(cacheKey) } : {}),
+      }),
+      opacity,
+      zIndex: 12,
+    }) : null;
     for (const layer of this.overlays) layer.setVisible(!url);
     this.controlsLayer.setVisible(!url);
     if (this.placePreview) { this.map.addLayer(this.placePreview); this.fit(extent); }
@@ -152,18 +198,43 @@ export class CampusMap {
   }
   setElevationOpacity(opacity: number) { for (const layer of this.elevation) layer.setOpacity(opacity); }
   setTerrain(state: MapState | null, visible: boolean) {
+    const nextKey = state?.extent && !state.registrationStale && visible ? mapAssetKey(state, 'terrain-warp.png') : '';
+    if (nextKey === this.terrainKey) return;
     if (this.terrain) this.map.removeLayer(this.terrain);
     this.terrain = null;
-    if (!state?.extent || state.registrationStale || !visible) return;
-    this.terrain = new ImageLayer({ source: new ImageStatic({ url: mapAssetUrl(state, 'terrain-warp.png'), imageExtent: state.extent, projection: 'EPSG:3857' }), opacity: .8, zIndex: 20 });
+    this.terrainKey = nextKey;
+    if (!nextKey || !state?.extent) return;
+    this.terrain = new ImageLayer({
+      source: new ImageStatic({
+        url: mapAssetUrl(state, 'terrain-warp.png'),
+        imageExtent: state.extent,
+        projection: 'EPSG:3857',
+        imageLoadFunction: cachedImageLoadFunction(nextKey),
+      }),
+      opacity: .8,
+      zIndex: 20,
+    });
     this.map.addLayer(this.terrain);
   }
   /** One legend class of the sheet in a colour no class is printed in. */
   setLegendClass(state: MapState | null, classId: string | null) {
+    const name = classId ? `legend/${encodeURIComponent(classId)}.png` : '';
+    const nextKey = state?.extent && !state.registrationStale && name ? mapAssetKey(state, name) : '';
+    if (nextKey === this.legendClassKey) return;
     if (this.legendClass) this.map.removeLayer(this.legendClass);
     this.legendClass = null;
-    if (!state?.extent || state.registrationStale || !classId) return;
-    this.legendClass = new ImageLayer({ source: new ImageStatic({ url: mapAssetUrl(state, `legend/${encodeURIComponent(classId)}.png`), imageExtent: state.extent, projection: 'EPSG:3857' }), opacity: .75, zIndex: 21 });
+    this.legendClassKey = nextKey;
+    if (!nextKey || !state?.extent) return;
+    this.legendClass = new ImageLayer({
+      source: new ImageStatic({
+        url: mapAssetUrl(state, name),
+        imageExtent: state.extent,
+        projection: 'EPSG:3857',
+        imageLoadFunction: cachedImageLoadFunction(nextKey),
+      }),
+      opacity: .75,
+      zIndex: 21,
+    });
     this.map.addLayer(this.legendClass);
   }
   setRoutes(routes: Route[], selected: string | null = null) {

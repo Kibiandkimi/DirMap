@@ -28,6 +28,7 @@ export interface OfferedPlace { id: string; support: number | null; method: stri
 export interface MapState {
   assetId: string; processed?: boolean; name: string; width: number; height: number; version: number;
   sourceHash: string;
+  artifacts?: Record<string, string>;
   registrationStale?: boolean;
   terrainSchema?: string;
   terrainStale?: boolean;
@@ -138,7 +139,7 @@ export interface Site {
   id: string; name: string; shortName?: string; origin: Pixel; bbox: [number, number, number, number];
   builtin: boolean; status: 'ready' | 'pending' | 'fetching' | 'failed'; featureCount?: number; retrievedAt?: number; error?: string | null;
 }
-export interface Catalog { maps: { id: string; name: string; filename: string; sha256?: string; processed: boolean; controls: number | null;
+export interface Catalog { maps: { id: string; name: string; filename: string; sha256?: string; processed: boolean; version?: number | null; controls: number | null;
   siteId: string; builtin?: boolean;
   courseDefaults?: { mode: string; mandatoryLabels: string[]; mandatoryOrder: boolean; description?: string } | null }[];
   legends: { name: string; url: string }[]; sites: Site[] }

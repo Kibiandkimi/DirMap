@@ -1,6 +1,7 @@
 import { escapeHtml as e, type ContourHeightReference, type ContourReport, type MapState } from './types';
 import { ImageViewport } from './image-viewport';
-import { mapAssetUrl, workbenchKey } from './workbench';
+import { loadCachedImage, mapAssetKey, mapImageUrl, peekCachedImage } from './asset-cache';
+import { workbenchKey } from './workbench';
 
 type Selection = { id: string; heightM: number };
 type Draft = { version: number; revision: number; interval: string; reference: ContourHeightReference;
@@ -43,7 +44,9 @@ export function showContours(state: MapState, report: ContourReport,
   const enabled = field<HTMLInputElement>('[data-sequence-mode]'), filter = field<HTMLSelectElement>('[data-filter]');
   reference.value = draft?.reference ?? report.heightReference;
   direction.value = draft?.direction ?? '1';
-  const canvas = field<HTMLCanvasElement>('canvas'), image = new Image(), context = canvas.getContext('2d')!;
+  const canvas = field<HTMLCanvasElement>('canvas'), context = canvas.getContext('2d')!;
+  const imageKey = mapAssetKey(state, 'working.jpg');
+  let image: HTMLImageElement | null = peekCachedImage(imageKey);
   canvas.width = state.width; canvas.height = state.height;
   let selected: string | null = null, scale = 1, submitted = false, saving = false, lastWritten = '';
   const history: { id: string; height: string; use: boolean; next: string }[] = [];
@@ -71,7 +74,7 @@ export function showContours(state: MapState, report: ContourReport,
   }
   function draw() {
     context.clearRect(0, 0, canvas.width, canvas.height);
-    if (image.complete && image.naturalWidth) context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    if (image && image.complete && image.naturalWidth) context.drawImage(image, 0, 0, canvas.width, canvas.height);
     for (const curve of report.contours) {
       context.strokeStyle = curve.id === selected ? '#f34d12' : useInput(curve.id).checked || curve.automaticallyUsed ? '#168456' : curve.calibrated ? '#0876c9' : '#8a8e86';
       context.lineWidth = (curve.id === selected ? 4 : 1.2)/scale;
@@ -143,7 +146,12 @@ export function showContours(state: MapState, report: ContourReport,
       if (best) { focus(best.id); if (enabled.checked) annotate(best.id); }
     },
   });
-  image.onload = draw; image.src = mapAssetUrl(state, 'working.jpg');
+  if (!image) {
+    void loadCachedImage(imageKey, mapImageUrl(state, 'working.jpg')).then(loaded => {
+      if (!dialog.isConnected) return;
+      image = loaded; draw();
+    }, () => { /* contours remain interactive even if image failed */ });
+  }
   field<HTMLButtonElement>('[data-close]').onclick = () => dialog.close();
   dialog.addEventListener('close', () => { if (!submitted) persist(); viewport.destroy(); dialog.remove(); }, { once: true });
   field<HTMLButtonElement>('[data-fit]').onclick = () => viewport.fit();

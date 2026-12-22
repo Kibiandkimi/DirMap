@@ -720,3 +720,33 @@ def test_review_rejects_required_targets_that_share_a_number(client):
     state['controls'][1]['label'] = '32'
     store.save_state('szu-1', state)
     assert client.post('/api/maps/szu-1/review', json=review).status_code == 200
+
+
+def test_webp_format_option_shrinks_display_rasters_while_preserving_cache_and_version_guards(client):
+    rng = np.random.default_rng(11)
+    rgba = np.zeros((320, 400, 4), np.uint8)
+    rgba[:, :, :3] = rng.integers(60, 230, (320, 400, 3), dtype=np.uint8)
+    rgba[20:300, 20:380, 3] = 255
+    state = store.get_state('szu-1')
+    overlay_path = store.artifact_path(state, 'overlay.png')
+    cv2.imwrite(str(overlay_path), rgba, [cv2.IMWRITE_PNG_COMPRESSION, 7])
+    png_resp = client.get('/assets/maps/szu-1/overlay.png?v=1')
+    webp_resp = client.get('/assets/maps/szu-1/overlay.png?v=1&fmt=webp')
+    assert png_resp.status_code == 200 and png_resp.headers['content-type'] == 'image/png'
+    assert webp_resp.status_code == 200 and webp_resp.headers['content-type'] == 'image/webp'
+    assert webp_resp.headers['cache-control'] == 'no-store'
+    assert len(webp_resp.content) < len(png_resp.content) * 0.5
+    assert client.get('/assets/maps/szu-1/overlay.png?v=99&fmt=webp').status_code == 409
+    assert client.get('/assets/maps/szu-1/overlay.png?v=1&fmt=bmp').status_code == 422
+    # Published course overlays also support compact WebP with immutable public caching.
+    state['controls'][0]['state'] = 'accepted'
+    store.save_state('szu-1', state)
+    assert client.post('/api/maps/szu-1/review', json={'version': 1, 'registrationChecked': True,
+        'controlsChecked': True, 'passagesChecked': True}).status_code == 200
+    plan = wait_job(client, client.post('/api/plans', json=request()).json()['id'])['result']
+    release_id = client.post('/api/releases', json={'assetId': 'szu-1', 'planId': plan['id']}).json()['id']
+    rel_webp = client.get(f'/api/releases/{release_id}/overlay.png?fmt=webp')
+    assert rel_webp.status_code == 200 and rel_webp.headers['content-type'] == 'image/webp'
+    assert 'immutable' in rel_webp.headers['cache-control']
+    assert len(rel_webp.content) < len(png_resp.content) * 0.5
+

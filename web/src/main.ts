@@ -25,7 +25,8 @@ import { legend as elevationLegend, modelExtent, overlapping, sharedReliefUrl, t
 import { HeightSampler } from './live-sampler';
 import { printSheets } from './print';
 import { fetchAccount, openSignIn, renderAccountChip, signInGate } from './account';
-import { mapAssetUrl, setWorkbench, watchAccountChanges, workbenchKey, workbenchScope } from './workbench';
+import { loadAssetUrl, mapAssetKey, mapImageUrl, peekAssetUrl } from './asset-cache';
+import { mapAssetUrl, onWorkbenchReset, setWorkbench, watchAccountChanges, workbenchKey, workbenchScope } from './workbench';
 import { GroupOverview, GroupPanel } from './groups';
 import { escapeHtml as e, lngLatToPixel, pixelToLngLat, type AccountState, type Anchor, type AutoTeamRequest, type Catalog, type ClassProgress, type Control, type Job, type MapState, type Pixel, type Plan, type PlanRequest, type Portal, type Route, type Site, type Surface, type TerrainEdit } from './types';
 
@@ -418,6 +419,7 @@ async function watchJob<T>(initial: Job<T>): Promise<T> {
       if (job.state === 'succeeded' && job.resultPruned) { rememberJob(null); throw new Error('这条记录的计算结果已按保留期限清理，请重新生成'); }
       if (job.state === 'succeeded') {
         rememberJob(null); $('job-status').classList.add('hidden');
+        if (['process', 'anchors', 'place'].includes(job.kind)) stitchedStateCache.clear();
         if (['process', 'terrain', 'anchors', 'place', 'elevation_rebuild'].includes(job.kind)) {
           sharedTerrain = null; void renderElevationLayer();
         }
@@ -685,10 +687,21 @@ function renderCatalog() {
     : `<div class="empty-small">${e(site?.name ?? '这个场地')}还没有地图。点右上角“＋ 导入”，上传定向地图的照片或扫描件（JPEG/PNG）。</div>`;
   $('legend-links').innerHTML = catalog.legends.map(l => `<a href="${e(l.url)}" target="_blank" rel="noreferrer">${e(l.name.includes('aigc') ? '随图定向运动图例（含 AIGC 标记）' : l.name)} <span>↗</span></a>`).join('');
 }
+const siteReferenceCache = new Map<string, object>();
+const stitchedStateCache = new Map<string, MapState>();
+onWorkbenchReset(() => { siteReferenceCache.clear(); stitchedStateCache.clear(); });
+
 async function showSiteReference() {
-  const site = activeSite;
-  try { const data = await api<object>(`/api/reference?site=${encodeURIComponent(site)}`); if (site === activeSite) campusMap.setReference(data); }
-  catch { if (site === activeSite) campusMap.setReference({ type: 'FeatureCollection', features: [] }); }
+  const siteId = activeSite;
+  const site = currentSite();
+  const cacheKey = site ? `${siteId}:${site.retrievedAt ?? 'builtin'}:${site.featureCount ?? 0}` : siteId;
+  const cached = siteReferenceCache.get(cacheKey);
+  if (cached) { campusMap.setReference(cached); return; }
+  try {
+    const data = await api<object>(`/api/reference?site=${encodeURIComponent(siteId)}`);
+    siteReferenceCache.set(cacheKey, data);
+    if (siteId === activeSite) campusMap.setReference(data);
+  } catch { if (siteId === activeSite) campusMap.setReference({ type: 'FeatureCollection', features: [] }); }
 }
 /** Switch place: its reference, view and last selected map in this workbench. */
 async function selectSite(id: string, mapId?: string) {
@@ -742,7 +755,7 @@ async function loadState(id: string, fit = true) {
   if (load !== stateLoad) return false;
   try { if (id) localStorage.setItem(workbenchKey(`map:${activeSite}`), id); else localStorage.removeItem(workbenchKey(`map:${activeSite}`)); }
   catch { /* Selection still works when local preferences cannot be stored. */ }
-  activeId = id; state = next.processed ? next : null; fieldCheckPoints = []; campusMap.setFieldChecks([]); anchors = []; renderAnchors(); resetPlan(); startPixel = finishPixel = null; startSurfaceId = finishSurfaceId = null;
+  activeId = id; state = next.processed ? next : null; if (state) stitchedStateCache.set(`${state.assetId}:${state.version}`, state); fieldCheckPoints = []; campusMap.setFieldChecks([]); anchors = []; renderAnchors(); resetPlan(); startPixel = finishPixel = null; startSurfaceId = finishSurfaceId = null;
   initializeRules();
   void loadLegend();
   campusMap.setEndpoint('start', null); campusMap.setEndpoint('finish', null); mapPicker.cancel(); $('map-action-hint').classList.add('hidden');
@@ -769,7 +782,15 @@ async function updateOverlays() {
   const update = ++overlayUpdate;
   let states = state ? [state] : [];
   if ($<HTMLInputElement>('stitch-maps').checked) {
-    const all = await Promise.all(siteMaps().filter(m => m.processed && m.id !== activeId).map(m => api<MapState>(`/api/maps/${m.id}`)));
+    const others = siteMaps().filter(m => m.processed && m.id !== activeId);
+    const all = await Promise.all(others.map(async m => {
+      const key = m.version != null ? `${m.id}:${m.version}` : null;
+      const cached = key ? stitchedStateCache.get(key) : undefined;
+      if (cached) return cached;
+      const loaded = await api<MapState>(`/api/maps/${m.id}`);
+      stitchedStateCache.set(`${loaded.assetId}:${loaded.version}`, loaded);
+      return loaded;
+    }));
     if (update !== overlayUpdate) return;
     states = [...all, ...states];
   }
@@ -1113,7 +1134,12 @@ $('registration-quality').addEventListener('click', event => {
   if (!state || !place) return;
   if (preview) {
     const close = placePreview?.id === preview;
-    campusMap.setPlacePreview(close ? null : mapAssetUrl(state, place.preview), place.extent, number('overlay-opacity') / 100);
+    campusMap.setPlacePreview(
+      close ? null : mapImageUrl(state, place.preview),
+      place.extent,
+      number('overlay-opacity') / 100,
+      close ? undefined : mapAssetKey(state, place.preview),
+    );
     placePreview = close ? null : { assetId: state.assetId, version: state.version, id: preview };
     renderState();
   }
@@ -1655,7 +1681,12 @@ function openReferencePhotos(controlId?: string) {
   if (!state) return;
   const assetId = state.assetId;
   let photoState = state;
-  showSheetPhotos(state.sheetPhotos ?? [], p => mapAssetUrl(photoState, `sheet-photos/${encodeURIComponent(p.id)}.jpg`), controlId, async (photo, label) => {
+  const photoName = (p: SheetPhoto) => `sheet-photos/${encodeURIComponent(p.id)}.jpg`;
+  const source = {
+    peek: (p: SheetPhoto) => peekAssetUrl(mapAssetKey(photoState, photoName(p))),
+    load: (p: SheetPhoto) => loadAssetUrl(mapAssetKey(photoState, photoName(p)), mapAssetUrl(photoState, photoName(p))),
+  };
+  showSheetPhotos(state.sheetPhotos ?? [], source, controlId, async (photo, label) => {
     if (!state || state.assetId !== assetId) throw new Error('地图已切换，请重新打开参考照片');
     photoState = await api<MapState>(`/api/maps/${assetId}/sheet-photos/${encodeURIComponent(photo.id)}`, { method: 'PATCH', body: JSON.stringify({ version: photoState.version, label }) });
     if (state?.assetId === assetId && state.version <= photoState.version) { state = photoState; resetPlan(); renderState(); }

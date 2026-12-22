@@ -108,7 +108,7 @@ self.addEventListener('fetch', event => {
     event.respondWith(cachedRelief(request));
   } else if (OVERLAY.test(url.pathname) || PHOTO.test(url.pathname)) {
     event.respondWith((async () => {
-      const cache = await caches.open(COURSES), cached = await cache.match(request);
+      const cache = await caches.open(COURSES), cached = await cache.match(request) || (OVERLAY.test(url.pathname) ? await cache.match(url.pathname) : undefined);
       if (cached) return cached;
       const response = await fetch(request);
       if (response.ok) { await cache.put(request, response.clone()); await trimCourses(cache); }
@@ -129,9 +129,10 @@ self.addEventListener('message', event => {
       const id = event.data.id, cache = await caches.open(COURSES);
       const url = `/api/releases/${id}`, course = await limitedFetch(url, 30000);
       if (!course.ok || (await course.clone().json()).superseded) throw new Error('课程已更新或不可用');
-      const overlay = await limitedFetch(url + '/overlay.png', 60000);
+      const overlayUrl = url + '/overlay.png' + (event.data.webp ? '?fmt=webp' : '');
+      const overlay = await limitedFetch(overlayUrl, 60000);
       if (!overlay.ok) throw new Error('原图尚未下载完整');
-      await cache.put(url + '/overlay.png', overlay);
+      await cache.put(overlayUrl, overlay);
       const saved = await course.clone().json(), origin = saved.frame?.origin;
       const photos = saved.sheetPhotos ?? [];
       for (let offset = 0; offset < photos.length; offset += 4) {

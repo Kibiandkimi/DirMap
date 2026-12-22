@@ -5,7 +5,8 @@ import 'ol/ol.css';
 import './style.css';
 import './elevation.css';
 import { fetchAccount, openSignIn, renderAccountChip } from './account';
-import { mapAssetUrl, setWorkbench, watchAccountChanges, workbenchKey, workbenchScope } from './workbench';
+import { loadCachedImage, mapAssetKey, mapImageUrl } from './asset-cache';
+import { setWorkbench, watchAccountChanges, workbenchKey, workbenchScope } from './workbench';
 import { escapeHtml as e, type AccountState, type MapState } from './types';
 import type { HeightGrid, HeightRegion, HeightStatus, HeightTrack, TrackDetail, TravelDiagnostics } from './elevation-types';
 import { ElevationView } from './elevation-view';
@@ -347,7 +348,7 @@ async function applyOverlay() {
   try {
     const state: MapState = await api('/api/maps/' + encodeURIComponent(id));
     if (!state.extent || state.registrationStale) throw new Error('这张图的配准已过期，请先在课程工作台重新配准');
-    const image = new Image(); image.src = mapAssetUrl(state, 'overlay.png'); await image.decode();
+    const image = await loadCachedImage(mapAssetKey(state, 'overlay.png'), mapImageUrl(state, 'overlay.png'));
     if (request === overlayRequest) viewer.setOverlay({ image, extent: state.extent });
   } catch (error) {
     if (request !== overlayRequest) return;

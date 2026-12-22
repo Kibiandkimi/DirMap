@@ -1,3 +1,5 @@
+import { supportsWebp } from './asset-cache';
+
 let registration: Promise<ServiceWorkerRegistration | null> | null = null;
 
 export function installOffline(): Promise<ServiceWorkerRegistration | null> {
@@ -17,6 +19,6 @@ export async function saveOfflineCourse(id: string): Promise<void> {
       clearTimeout(timer); channel.port1.close();
       if (event.data.ok) resolve(); else reject(new Error(event.data.message || '课程保存失败'));
     };
-    worker.postMessage({ type: 'CACHE_COURSE', id }, [channel.port2]);
+    worker.postMessage({ type: 'CACHE_COURSE', id, webp: supportsWebp() }, [channel.port2]);
   });
 }
